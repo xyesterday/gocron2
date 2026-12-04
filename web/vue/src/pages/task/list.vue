@@ -1,5 +1,10 @@
 <script setup>
 import appPage from '../../layout/page.vue'
+import taskLogPanel from '../../components/taskLogPanel.vue'
+import taskResult from '../../components/taskResult.vue'
+import dialogLogResult from '../../components/dialog/logResult.vue'
+import taskExportDialog from '../../components/taskExportDialog.vue'
+import taskImportDialog from '../../components/taskImportDialog.vue'
 </script>
 <template>
   <appPage>
@@ -54,11 +59,14 @@ import appPage from '../../layout/page.vue'
       </el-row>
     </el-form>
     <el-row type="flex" justify="end">
+      <el-button icon="Download" @click="exportDialog = true" v-if="isAdmin">导出{{ selectedTasks.length ? '(已选 ' + selectedTasks.length + ')' : '' }}</el-button>
+      <el-button icon="Upload" @click="importDialog = true" v-if="isAdmin">导入</el-button>
       <el-button type="primary" icon="Edit" @click="toEdit(null)" v-if="$store.getters.user.isAdmin">新增</el-button>
       <el-button type="info" icon="Refresh" @click="refresh">刷新</el-button>
     </el-row>
     <el-container>
-      <el-table :data="tasks" border row-key="id">
+      <el-table :data="tasks" border row-key="id" @selection-change="onSelect">
+        <el-table-column type="selection" width="40" reserve-selection v-if="isAdmin" />
         <el-table-column type="expand">
           <template #default="scope">
             <el-descriptions border>
@@ -115,15 +123,15 @@ import appPage from '../../layout/page.vue'
         </el-table-column>
         <el-table-column
           prop="id"
-          label="任务ID" min-width="60">
+          label="ID" width="56" align="center">
         </el-table-column>
         <el-table-column
           prop="name"
-          label="任务名称" min-width="100">
+          label="任务名称" min-width="140" show-overflow-tooltip>
         </el-table-column>
         <el-table-column
           prop="tag"
-          label="标签">
+          label="标签" width="90">
           <template #default="scope">
             <el-button size="small" type="success" plain @click="toTasksByTag(scope.row)" v-if="scope.row.tag">{{scope.row.tag}}</el-button>
           </template>
@@ -131,7 +139,28 @@ import appPage from '../../layout/page.vue'
         <el-table-column
           prop="spec"
           label="cron表达式"
-          width="120">
+          width="125">
+          <template #default="scope">
+            <span class="mono">{{scope.row.spec}}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="最后执行时间" width="150">
+          <template #default="scope">
+            <span v-if="scope.row.last_run_info && scope.row.last_run_info.id">
+              {{$filters.formatTime(scope.row.last_run_info.start_time)}}
+            </span>
+            <span v-else class="muted">从未执行</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="最后结果" width="92" align="center">
+          <template #default="scope">
+            <!-- 点击状态标签可以直接查看(执行中则是实时)日志 -->
+            <span v-if="scope.row.last_run_info && scope.row.last_run_info.id"
+              class="clickable" @click="showResult(scope.row.last_run_info)">
+              <taskResult :modelValue="scope.row.last_run_info.status"></taskResult>
+            </span>
+            <span v-else class="muted">-</span>
+          </template>
         </el-table-column>
         <el-table-column label="下次执行时间" width="150">
           <template #default="scope">
@@ -141,10 +170,10 @@ import appPage from '../../layout/page.vue'
         <el-table-column
           prop="protocol"
           :formatter="formatProtocol"
-          label="执行方式" width="80">
+          label="方式" width="64" align="center">
         </el-table-column>
         <el-table-column
-          label="状态" width="80" v-if="isAdmin" >
+          label="状态" width="64" align="center" v-if="isAdmin" >
             <template #default="scope">
               <el-switch
                 v-if="scope.row.level === 1"
@@ -156,7 +185,7 @@ import appPage from '../../layout/page.vue'
               </el-switch>
             </template>
         </el-table-column>
-        <el-table-column label="状态" width="100" v-else>
+        <el-table-column label="状态" width="64" align="center" v-else>
           <template #default="scope">
             <el-switch
               v-if="scope.row.level === 1"
@@ -171,14 +200,16 @@ import appPage from '../../layout/page.vue'
           align="center"
           header-align="left"
           label="操作"
-          width="150"
-          v-if="isAdmin">
+          fixed="right"
+          :width="isAdmin ? 296 : 96">
           <template #default="scope">
-            <el-button-group>
-              <el-button type="primary" size="small" @click="toEdit(scope.row)" :disabled="!checkAuth(scope.row)">编辑</el-button>
-              <el-button type="success" size="small" @click="runTask(scope.row)" :disabled="!checkAuth(scope.row)">手动执行</el-button>
-              <el-button type="danger" size="small" @click="remove(scope.row)" :disabled="!checkAuth(scope.row)">删除</el-button>
-              <el-button type="info" size="small" @click="jumpToLog(scope.row)">查看日志</el-button>
+            <!-- 顺序: 查看日志 → 手动执行 → 编辑 → 删除(删除会二次确认) -->
+            <el-button-group class="ops">
+              <el-button type="info" size="small" @click="showLog(scope.row)">查看日志</el-button>
+              <el-button type="success" size="small" v-if="isAdmin" @click="runTask(scope.row)" :disabled="!checkAuth(scope.row)">手动执行</el-button>
+              <el-button type="primary" size="small" v-if="isAdmin" @click="toEdit(scope.row)" :disabled="!checkAuth(scope.row)">编辑</el-button>
+              <el-button type="warning" size="small" v-if="isAdmin" @click="cloneTask(scope.row)">克隆</el-button>
+              <el-button type="danger" size="small" v-if="isAdmin" @click="remove(scope.row)" :disabled="!checkAuth(scope.row)">删除</el-button>
             </el-button-group>
           </template>
         </el-table-column>
@@ -197,6 +228,13 @@ import appPage from '../../layout/page.vue'
         @next-click="changePage">
       </el-pagination>
     </el-row>
+    <el-dialog v-model="logDialog" :title="'任务日志 - ' + logTask.name + ' (ID ' + logTask.id + ')'"
+      width="1000px" top="5vh" destroy-on-close>
+      <taskLogPanel v-if="logDialog" :taskId="logTask.id" />
+    </el-dialog>
+    <dialogLogResult v-model="resultDialog" :logId="resultLogId"></dialogLogResult>
+    <taskExportDialog v-model="exportDialog" :selectedIds="selectedTasks.map(t => t.id)" />
+    <taskImportDialog v-model="importDialog" @done="refreshAfterImport" />
   </appPage>
 </template>
 
@@ -222,6 +260,14 @@ export default {
         command: sessionStorage.getItem('searchParams.command') || '',
       },
       isAdmin: this.$store.getters.user.isAdmin,
+      logDialog: false,
+      resultDialog: false,
+      exportDialog: false,
+      importDialog: false,
+      selectedTasks: [],
+      resultLogId: 0,
+      timer: null,
+      logTask: { id: 0, name: "" },
       protocolList: [
         {
           value: '1',
@@ -251,6 +297,11 @@ export default {
     }
     this.initTagList()
     this.search()
+    // 有任务正在执行时, 每 5 秒静默刷新一次列表, "最后结果"会自动从"执行中"变成"成功/失败"
+    this.timer = setInterval(this.silentRefresh, 5000)
+  },
+  beforeUnmount () {
+    clearInterval(this.timer)
   },
   methods: {
     changeStatus (item) {
@@ -317,6 +368,16 @@ export default {
         }
       })
     },
+    // 静默刷新: 不清空列表, 不弹提示, 只在有任务处于"执行中"时才请求
+    silentRefresh (force = false) {
+      if (!force && !this.tasks.some(t => t.last_run_info && t.last_run_info.status === 1)) {
+        return
+      }
+      taskService.list(this.searchParams, (tasks) => {
+        this.tasks = tasks.data
+        this.taskTotal = tasks.total
+      })
+    },
     initTagList(){
       taskService.tagList((list) => {
         this.tagList = list
@@ -326,6 +387,7 @@ export default {
       this.$appConfirm(() => {
         taskService.run(item.id, () => {
           this.$message.success('任务已开始执行')
+          setTimeout(() => this.silentRefresh(true), 1500)
         })
       }, true)
     },
@@ -336,8 +398,26 @@ export default {
         })
       })
     },
-    jumpToLog (item) {
-      this.$router.push(`/task/log?task_id=${item.id}`)
+    onSelect (rows) {
+      this.selectedTasks = rows
+    },
+    refreshAfterImport () {
+      this.search()
+      this.initTagList()
+    },
+    // 克隆: 打开新建页面, 并带上原任务的全部配置, 修改后保存即可快速创建相似的任务
+    cloneTask (item) {
+      this.$router.push({ path: '/task/create', query: { clone: item.id } })
+    },
+    // 点击"最后结果"直接查看那次执行的结果(执行中则是实时日志)
+    showResult (lastRun) {
+      this.resultLogId = lastRun.id
+      this.resultDialog = true
+    },
+    // 在弹窗里查看该任务的日志(无需跳转页面)
+    showLog (item) {
+      this.logTask = { id: item.id, name: item.name }
+      this.logDialog = true
     },
     refresh () {
       this.search(() => {
@@ -363,3 +443,22 @@ export default {
   }
 }
 </script>
+
+<style scoped>
+.mono {
+  font-family: Consolas, Menlo, monospace;
+  font-size: 12.5px;
+}
+.muted {
+  color: var(--el-text-color-placeholder);
+}
+.clickable {
+  cursor: pointer;
+}
+/* 四个按钮保持在同一行, 不换行 */
+.ops {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+</style>

@@ -124,6 +124,9 @@ import dialogLogResult from '../../components/dialog/logResult.vue'
           <el-button size="small" type="success"
                       v-if="scope.row.status === 2"
                       @click="showTaskResult(scope.row)">查看结果</el-button>
+          <el-button size="small" type="primary"
+                      v-if="scope.row.status === 1"
+                      @click="showTaskResult(scope.row)">实时日志</el-button>
           <el-button size="small" type="warning"
                       v-if="scope.row.status === 0"
                       @click="showTaskResult(scope.row)" >查看结果</el-button>
@@ -139,6 +142,9 @@ import dialogLogResult from '../../components/dialog/logResult.vue'
           <el-button size="small" type="success"
                       v-if="scope.row.status === 2"
                       @click="showTaskResult(scope.row)">查看结果</el-button>
+          <el-button size="small" type="primary"
+                      v-if="scope.row.status === 1"
+                      @click="showTaskResult(scope.row)">实时日志</el-button>
           <el-button size="small" type="warning"
                       v-if="scope.row.status === 0"
                       @click="showTaskResult(scope.row)" >查看结果</el-button>
@@ -158,7 +164,7 @@ import dialogLogResult from '../../components/dialog/logResult.vue'
         @next-click="changePage">
       </el-pagination>
     </el-row>
-    <dialogLogResult v-model="dialogVisible" :data="currentTaskResult"></dialogLogResult>
+    <dialogLogResult v-model="dialogVisible" :logId="currentLogId"></dialogLogResult>
   </appPage>
 </template>
 
@@ -170,6 +176,7 @@ export default {
   data () {
     return {
       logs: [],
+      timer: null,
       logTotal: 0,
       searchParams: {
         page_size: 20,
@@ -180,7 +187,8 @@ export default {
       },
       isAdmin: this.$store.getters.user.isAdmin,
       dialogVisible: false,
-      currentTaskResult: {
+      currentLogId: 0,
+      currentTaskResultUnused: {
         command: '',
         result: ''
       },
@@ -222,6 +230,11 @@ export default {
       this.searchParams.page = parseInt(this.$route.query.page)
     }
     this.search()
+    // 有任务正在执行时, 每 3 秒静默刷新列表(不清空列表, 不闪烁)
+    this.timer = setInterval(this.silentRefresh, 3000)
+  },
+  beforeUnmount () {
+    clearInterval(this.timer)
   },
   watch: {
     searchParams: {
@@ -243,6 +256,13 @@ export default {
         return 'http'
       }
       return 'shell'
+    },
+    silentRefresh () {
+      if (!this.logs.some(l => l.status === 1)) return
+      taskLogService.list(this.searchParams, (data) => {
+        this.logs = data.data
+        this.logTotal = data.total
+      })
     },
     changePage (page) {
       this.searchParams.page = page
@@ -292,9 +312,8 @@ export default {
       })
     },
     showTaskResult (item) {
+      this.currentLogId = item.id
       this.dialogVisible = true
-      this.currentTaskResult.command = item.command
-      this.currentTaskResult.result = item.result
     },
     refresh () {
       this.search(() => {

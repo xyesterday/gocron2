@@ -1,16 +1,17 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/ouqiang/goutil"
+	"github.com/robfig/cron/v3"
 
-	"github.com/jakecoffman/cron"
 	"github.com/up9cloud/gocron2/internal/models"
 	"github.com/up9cloud/gocron2/internal/modules/app"
 	"github.com/up9cloud/gocron2/internal/modules/httpclient"
@@ -18,15 +19,50 @@ import (
 	"github.com/up9cloud/gocron2/internal/modules/notify"
 	rpcClient "github.com/up9cloud/gocron2/internal/modules/rpc/client"
 	pb "github.com/up9cloud/gocron2/internal/modules/rpc/proto"
+	"github.com/up9cloud/gocron2/internal/modules/utils"
 )
 
 var (
 	ServiceTask Task
 )
 
+// crontab 表达式格式: 秒 分 时 天 月 [周], 周可省略; 同时支持 @every 1h、@daily 等描述符。
+// 与旧版使用的 jakecoffman/cron 的语法保持一致。
+var cronParser = cron.NewParser(
+	cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.DowOptional | cron.Descriptor,
+)
+
+// NormalizeSpec 清理 crontab 表达式: 去掉零宽字符/BOM(复制粘贴时经常夹带, 肉眼看不见却会导致解析失败),
+// 把全角字符(＊ ， ／ ？ 等)转成半角, 各种空白(含制表符、全角空格、换行)统一为单个空格。
+func NormalizeSpec(spec string) string {
+	var b strings.Builder
+	for _, r := range spec {
+		switch {
+		case r == 0x200B || r == 0x200C || r == 0x200D || r == 0x2060 || r == 0xFEFF:
+			continue
+		case r >= 0xFF01 && r <= 0xFF5E: // 全角 ASCII
+			b.WriteRune(r - 0xFEE0)
+		case unicode.IsSpace(r):
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// ParseSpec 校验 crontab 表达式(宽松: 与调度器加载已有任务时使用同样的规则)
+func ParseSpec(spec string) error {
+	_, err := cronParser.Parse(NormalizeSpec(spec))
+	return err
+}
+
 var (
 	// 定时任务调度管理器
 	serviceCron *cron.Cron
+	// 任务ID -> 调度器中的条目ID
+	cronEntries   = make(map[int]cron.EntryID)
+	cronEntriesMu sync.Mutex
 
 	// 同一任务是否有实例处于运行中
 	runInstance Instance
@@ -37,6 +73,17 @@ var (
 	// 并发队列, 限制同时运行的任务数量
 	concurrencyQueue ConcurrencyQueue
 )
+
+// 把 robfig/cron 的日志接到应用日志
+type cronLogger struct{}
+
+func (cronLogger) Info(msg string, keysAndValues ...interface{}) {
+	logger.Debugf("cron: %s %v", msg, keysAndValues)
+}
+
+func (cronLogger) Error(err error, msg string, keysAndValues ...interface{}) {
+	logger.Errorf("cron: %s: %v %v", msg, err, keysAndValues)
+}
 
 // 并发队列
 type ConcurrencyQueue struct {
@@ -51,10 +98,9 @@ func (cq *ConcurrencyQueue) Done() {
 	<-cq.queue
 }
 
-// 任务计数
+// 任务计数: 统计正在运行的任务, 退出时等待它们结束
 type TaskCount struct {
-	wg   sync.WaitGroup
-	exit chan struct{}
+	wg sync.WaitGroup
 }
 
 func (tc *TaskCount) Add() {
@@ -65,15 +111,8 @@ func (tc *TaskCount) Done() {
 	tc.wg.Done()
 }
 
-func (tc *TaskCount) Exit() {
-	tc.wg.Done()
-	<-tc.exit
-}
-
 func (tc *TaskCount) Wait() {
-	tc.Add()
 	tc.wg.Wait()
-	close(tc.exit)
 }
 
 // 任务ID作为Key
@@ -88,8 +127,12 @@ func (i *Instance) has(key int) bool {
 	return ok
 }
 
-func (i *Instance) add(key int) {
-	i.m.Store(key, struct{}{})
+// tryAdd 原子地标记任务开始运行, 如果已经在运行返回 false。
+// 之前是 has() 检查和 add() 分开执行, 两个触发同时到达时都能通过检查, 导致 multi=0 的任务被并发执行。
+func (i *Instance) tryAdd(key int) bool {
+	_, loaded := i.m.LoadOrStore(key, struct{}{})
+
+	return !loaded
 }
 
 func (i *Instance) done(key int) {
@@ -106,11 +149,15 @@ type TaskResult struct {
 
 // 初始化任务, 从数据库取出所有任务, 添加到定时任务并运行
 func (task Task) Initialize() {
-	serviceCron = cron.New()
+	serviceCron = cron.New(
+		cron.WithParser(cronParser),
+		cron.WithLogger(cronLogger{}),
+		cron.WithChain(cron.Recover(cronLogger{})),
+	)
 	serviceCron.Start()
 	concurrencyQueue = ConcurrencyQueue{queue: make(chan struct{}, app.Setting.ConcurrencyQueue)}
-	taskCount = TaskCount{sync.WaitGroup{}, make(chan struct{})}
-	go taskCount.Wait()
+
+	startLogCleaner()
 
 	logger.Info("开始初始化定时任务")
 	taskModel := new(models.Task)
@@ -160,29 +207,30 @@ func (task Task) Add(taskModel models.Task) {
 		return
 	}
 
-	cronName := strconv.Itoa(taskModel.Id)
-	err := goutil.PanicToError(func() {
-		serviceCron.AddFunc(taskModel.Spec, taskFunc, cronName)
-	})
+	entryID, err := serviceCron.AddFunc(NormalizeSpec(taskModel.Spec), taskFunc)
 	if err != nil {
-		logger.Error("添加任务到调度器失败#", err)
+		logger.Errorf("添加任务到调度器失败#任务Id-%d#%s", taskModel.Id, err)
+		return
 	}
+	cronEntriesMu.Lock()
+	cronEntries[taskModel.Id] = entryID
+	cronEntriesMu.Unlock()
 }
 
 func (task Task) NextRunTime(taskModel models.Task) time.Time {
 	if taskModel.Level != models.TaskLevelParent ||
-		taskModel.Status != models.Enabled {
+		taskModel.Status != models.Enabled ||
+		serviceCron == nil {
 		return time.Time{}
 	}
-	entries := serviceCron.Entries()
-	taskName := strconv.Itoa(taskModel.Id)
-	for _, item := range entries {
-		if item.Name == taskName {
-			return item.Next
-		}
+	cronEntriesMu.Lock()
+	entryID, ok := cronEntries[taskModel.Id]
+	cronEntriesMu.Unlock()
+	if !ok {
+		return time.Time{}
 	}
 
-	return time.Time{}
+	return serviceCron.Entry(entryID).Next
 }
 
 // 停止运行中的任务
@@ -191,18 +239,32 @@ func (task Task) Stop(ip string, port int, id int64) {
 }
 
 func (task Task) Remove(id int) {
-	serviceCron.RemoveJob(strconv.Itoa(id))
+	cronEntriesMu.Lock()
+	entryID, ok := cronEntries[id]
+	delete(cronEntries, id)
+	cronEntriesMu.Unlock()
+	if ok {
+		serviceCron.Remove(entryID)
+	}
 }
 
 // 等待所有任务结束后退出
 func (task Task) WaitAndExit() {
-	serviceCron.Stop()
-	taskCount.Exit()
+	if serviceCron != nil {
+		<-serviceCron.Stop().Done()
+	}
+	taskCount.Wait()
 }
 
 // 直接运行任务
-func (task Task) Run(taskModel models.Task) {
-	go createJob(taskModel)()
+func (task Task) Run(taskModel models.Task) error {
+	job := createJob(taskModel)
+	if job == nil {
+		return fmt.Errorf("不支持的任务协议: %d", taskModel.Protocol)
+	}
+	go job()
+
+	return nil
 }
 
 type Handler interface {
@@ -223,7 +285,7 @@ func (h *HTTPHandler) Run(taskModel models.Task, taskUniqueId int64) (result str
 	if taskModel.HttpMethod == models.TaskHTTPMethodGet {
 		resp = httpclient.Get(taskModel.Command, taskModel.Timeout)
 	} else {
-		urlFields := strings.Split(taskModel.Command, "?")
+		urlFields := strings.SplitN(taskModel.Command, "?", 2)
 		taskModel.Command = urlFields[0]
 		var params string
 		if len(urlFields) >= 2 {
@@ -236,60 +298,86 @@ func (h *HTTPHandler) Run(taskModel models.Task, taskUniqueId int64) (result str
 		return resp.Body, fmt.Errorf("HTTP状态码非200-->%d", resp.StatusCode)
 	}
 
-	return resp.Body, err
+	return resp.Body, nil
 }
 
 // RPC调用执行任务
 type RPCHandler struct{}
 
 func (h *RPCHandler) Run(taskModel models.Task, taskUniqueId int64) (result string, err error) {
+	if len(taskModel.Hosts) == 0 {
+		return "", errors.New("任务没有关联主机, 请在任务中选择主机")
+	}
 	taskRequest := new(pb.TaskRequest)
 	taskRequest.Timeout = int32(taskModel.Timeout)
 	taskRequest.Command = taskModel.Command
 	taskRequest.Id = taskUniqueId
+
+	// 实时日志: 节点边执行边推送输出, 每秒把当前输出写入任务日志的 result 字段,
+	// 这样在任务日志页面可以看到"执行中"的任务正在输出什么。
+	live := newLiveLog(taskUniqueId, taskModel.Hosts, updateLiveResult)
+	stopLive := live.start()
+
 	resultChan := make(chan TaskResult, len(taskModel.Hosts))
-	for _, taskHost := range taskModel.Hosts {
-		go func(th models.TaskHostDetail) {
-			output, err := rpcClient.Exec(th.Name, th.Port, taskRequest)
+	for i, taskHost := range taskModel.Hosts {
+		go func(idx int, th models.TaskHostDetail) {
+			output, err := rpcClient.ExecStream(th.Name, th.Port, taskRequest, func(chunk string) {
+				live.append(idx, chunk)
+			})
 			errorMessage := ""
 			if err != nil {
 				errorMessage = err.Error()
 			}
-			outputMessage := fmt.Sprintf("主机: [%s-%s:%d]\n%s\n%s\n\n",
-				th.Alias, th.Name, th.Port, errorMessage, output,
-			)
+			outputMessage := formatHostResult(th, errorMessage, output)
 			resultChan <- TaskResult{Err: err, Result: outputMessage}
-		}(taskHost)
+		}(i, taskHost)
 	}
 
 	var aggregationErr error = nil
-	aggregationResult := ""
+	var aggregationResult strings.Builder
 	for i := 0; i < len(taskModel.Hosts); i++ {
 		taskResult := <-resultChan
-		aggregationResult += taskResult.Result
+		aggregationResult.WriteString(taskResult.Result)
 		if taskResult.Err != nil {
 			aggregationErr = taskResult.Err
 		}
 	}
+	// 必须等实时写入协程退出后才返回, 否则它可能在最终结果写入之后又用旧内容覆盖
+	stopLive()
 
-	return aggregationResult, aggregationErr
+	return utils.TruncateOutput(aggregationResult.String()), aggregationErr
+}
+
+// 单个主机的结果文本(实时日志与最终结果使用同一种格式)
+func formatHostResult(th models.TaskHostDetail, errorMessage, output string) string {
+	return fmt.Sprintf("主机: [%s-%s:%d]\n%s\n%s\n\n", th.Alias, th.Name, th.Port, errorMessage, output)
+}
+
+// 限制字符串的最大字符数(按 rune 计算, 不会切断多字节字符)
+func limitRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+
+	return string([]rune(s)[:max])
 }
 
 // 创建任务日志
 func createTaskLog(taskModel models.Task, status models.Status) (int64, error) {
 	taskLogModel := new(models.TaskLog)
 	taskLogModel.TaskId = taskModel.Id
-	taskLogModel.Name = taskModel.Name
-	taskLogModel.Spec = taskModel.Spec
+	taskLogModel.Name = limitRunes(taskModel.Name, 64)
+	taskLogModel.Spec = limitRunes(taskModel.Spec, 64)
 	taskLogModel.Protocol = taskModel.Protocol
-	taskLogModel.Command = taskModel.Command
+	taskLogModel.Command = limitRunes(taskModel.Command, 256)
 	taskLogModel.Timeout = taskModel.Timeout
 	if taskModel.Protocol == models.TaskRPC {
 		aggregationHosts := make([]string, 0, len(taskModel.Hosts))
 		for _, host := range taskModel.Hosts {
 			aggregationHosts = append(aggregationHosts, fmt.Sprintf("%s - %s", host.Alias, host.Name))
 		}
-		taskLogModel.Hostname = strings.Join(aggregationHosts, "\n")
+		// hostname 字段只有 128 个字符, 主机多时超长会导致日志写入失败, 进而任务根本不会执行
+		taskLogModel.Hostname = limitRunes(strings.Join(aggregationHosts, "\n"), 128)
 	}
 	taskLogModel.StartTime = time.Now()
 	taskLogModel.Status = status
@@ -316,7 +404,7 @@ func updateTaskLog(taskLogId int64, taskResult TaskResult) (int64, error) {
 
 }
 
-func createJob(taskModel models.Task) cron.FuncJob {
+func createJob(taskModel models.Task) func() {
 	handler := createHandler(taskModel)
 	if handler == nil {
 		return nil
@@ -325,15 +413,23 @@ func createJob(taskModel models.Task) cron.FuncJob {
 		taskCount.Add()
 		defer taskCount.Done()
 
-		taskLogId := beforeExecJob(taskModel)
-		if taskLogId <= 0 {
-			return
-		}
-
+		// 不允许多实例运行时, 原子地占位; 已有实例在运行则只记录一条"取消"日志
 		if taskModel.Multi == 0 {
-			runInstance.add(taskModel.Id)
+			if !runInstance.tryAdd(taskModel.Id) {
+				if _, err := createTaskLog(taskModel, models.Cancel); err != nil {
+					logger.Error("任务取消#写入任务日志失败-", err)
+				}
+				return
+			}
 			defer runInstance.done(taskModel.Id)
 		}
+
+		taskLogId, err := createTaskLog(taskModel, models.Running)
+		if err != nil {
+			logger.Error("任务开始执行#写入任务日志失败-", err)
+			return
+		}
+		logger.Debugf("任务命令-%s", taskModel.Command)
 
 		concurrencyQueue.Add()
 		defer concurrencyQueue.Done()
@@ -359,22 +455,6 @@ func createHandler(taskModel models.Task) Handler {
 	return handler
 }
 
-// 任务前置操作
-func beforeExecJob(taskModel models.Task) (taskLogId int64) {
-	if taskModel.Multi == 0 && runInstance.has(taskModel.Id) {
-		createTaskLog(taskModel, models.Cancel)
-		return
-	}
-	taskLogId, err := createTaskLog(taskModel, models.Running)
-	if err != nil {
-		logger.Error("任务开始执行#写入任务日志失败-", err)
-		return
-	}
-	logger.Debugf("任务命令-%s", taskModel.Command)
-
-	return taskLogId
-}
-
 // 任务执行后置操作
 func afterExecJob(taskModel models.Task, taskResult TaskResult, taskLogId int64) {
 	_, err := updateTaskLog(taskLogId, taskResult)
@@ -390,11 +470,6 @@ func afterExecJob(taskModel models.Task, taskResult TaskResult, taskLogId int64)
 
 // 执行依赖任务, 多个任务并发执行
 func execDependencyTask(taskModel models.Task, taskResult TaskResult) {
-	// 父任务才能执行子任务
-	//if taskModel.Level != models.TaskLevelParent {
-	//	return
-	//}
-
 	// 是否存在子任务
 	dependencyTaskId := strings.TrimSpace(taskModel.DependencyTaskId)
 	if dependencyTaskId == "" {
@@ -419,7 +494,9 @@ func execDependencyTask(taskModel models.Task, taskResult TaskResult) {
 	}
 	for _, task := range tasks {
 		task.Spec = fmt.Sprintf("依赖任务(主任务ID-%d)", taskModel.Id)
-		ServiceTask.Run(task)
+		if err := ServiceTask.Run(task); err != nil {
+			logger.Errorf("运行依赖任务失败#任务ID-%d#%s", task.Id, err)
+		}
 	}
 }
 
@@ -462,10 +539,15 @@ func SendNotification(taskModel models.Task, taskResult TaskResult) {
 }
 
 // 执行具体任务
-func execJob(handler Handler, taskModel models.Task, taskUniqueId int64) TaskResult {
+func execJob(handler Handler, taskModel models.Task, taskUniqueId int64) (taskResult TaskResult) {
 	defer func() {
-		if err := recover(); err != nil {
-			logger.Error("panic#service/task.go:execJob#", err)
+		// 之前 panic 后返回零值 TaskResult(Err == nil), 任务会被记录为"执行成功"
+		if r := recover(); r != nil {
+			logger.Error("panic#service/task.go:execJob#", r)
+			taskResult = TaskResult{
+				Result: fmt.Sprintf("任务执行时发生 panic: %v", r),
+				Err:    fmt.Errorf("panic: %v", r),
+			}
 		}
 	}()
 	// 默认只运行任务一次

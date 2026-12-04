@@ -1,14 +1,20 @@
 <script setup>
 import appPage from '../../layout/page.vue'
+import cronHelper from '../../components/cronHelper.vue'
 </script>
 <template>
   <appPage>
+    <el-alert v-if="isClone && cloneSource" type="warning" show-icon :closable="false" style="margin-bottom: 16px"
+      :title="'正在克隆任务「' + cloneSource.name + '」(ID ' + cloneSource.id + ')'">
+      已载入它的全部配置, 请修改名称等内容后点「保存」创建新任务; 不点保存不会创建任何东西。
+      <span v-if="cloneSource.hadChildren">原任务的子任务依赖不会被复制(一个子任务只能属于一个主任务), 需要的话请重新选择。</span>
+    </el-alert>
     <el-form ref="form" :model="form" :rules="formRules" label-width="auto">
       <el-input v-model="form.id" type="hidden"></el-input>
       <el-row>
         <el-col :span="16">
-          <el-form-item label="任务名称" prop="name">
-            <el-input v-model.trim="form.name"></el-input>
+          <el-form-item label="任务名称" prop="name" :error="nameError">
+            <el-input v-model.trim="form.name" @input="nameError = ''"></el-input>
           </el-form-item>
         </el-col>
       </el-row>
@@ -86,8 +92,14 @@ import appPage from '../../layout/page.vue'
           <el-form-item label="crontab表达式" prop="spec">
             <el-input
               v-model.trim="form.spec"
-              placeholder="秒 分 时 天 月 周"
-            ></el-input>
+              placeholder="必须 6 段: 秒 分 时 日 月 周, 例如 0 0 9 * * * (每天 9 点)"
+              @blur="checkSpec"
+            >
+              <template #append>
+                <el-button @click="showCron = true">Cron 助手</el-button>
+              </template>
+            </el-input>
+            <div v-if="specHint" :class="['spec-hint', specHint.ok ? 'ok' : 'bad']">{{ specHint.text }}</div>
           </el-form-item>
         </el-col>
         <el-col :span="8">
@@ -98,10 +110,7 @@ import appPage from '../../layout/page.vue'
               @click="specSelect(item.value)"
             >{{ item.label }}</el-button>
           </template>
-          <el-tooltip placement="right">
-            <template #content>
-              https://pkg.go.dev/github.com/robfig/cron#hdr-Predefined_schedules
-            </template>
+          <el-tooltip placement="right" content="格式固定 6 段: 秒 分 时 日 月 周。点「Cron 助手」可在线生成并预览执行时间。">
             <el-icon><QuestionFilled /></el-icon>
           </el-tooltip>
         </el-col>
@@ -343,12 +352,15 @@ import appPage from '../../layout/page.vue'
         <el-button @click="cancel">取消</el-button>
       </el-form-item>
     </el-form>
+    <cronHelper v-model="showCron" :spec0="form.spec" @use="onCronUse" />
   </appPage>
 </template>
 
 <script>
 import taskService from '../../api/task'
 import notificationService from '../../api/notification'
+import httpClient from '../../utils/httpClient'
+import { normalizeCron, hasSixFields } from '../../utils/cron'
 
 export default {
   data () {
@@ -378,10 +390,18 @@ export default {
       },
       formRules: {
         name: [
-          {required: true, message: '请输入任务名称', trigger: 'blur'}
+          {required: true, message: '请输入任务名称', trigger: 'blur'},
+          {max: 64, message: '任务名称不能超过 64 个字符', trigger: 'blur'}
         ],
         spec: [
-          {required: true, message: '请输入crontab表达式', trigger: 'blur'}
+          {required: true, message: '请输入crontab表达式', trigger: 'blur'},
+          {validator: (rule, value, callback) => {
+            if (this.form.level !== 1 || hasSixFields(value)) {
+              callback()
+            } else {
+              callback(new Error('必须正好 6 段: 秒 分 时 日 月 周(标准 5 段写法请在最前面补一个 0 作为秒)'))
+            }
+          }, trigger: 'blur'}
         ],
         command: [
           {required: true, message: '请输入命令', trigger: 'blur'}
@@ -506,6 +526,11 @@ export default {
       selectedHosts: [],
       selectedMailNotifyIds: [],
       selectedSlackNotifyIds: [],
+      showCron: false,
+      isClone: false,
+      nameError: '',
+      cloneSource: null,
+      specHint: null,
       specOptions: [
         {
           value: '0 * * * * *',
@@ -532,8 +557,8 @@ export default {
           label: '每月第1天'
         },
         {
-          value: '@every 8h',
-          label: '每間隔8小時'
+          value: '0 0 */8 * * *',
+          label: '每8小时(0/8/16点)'
         }
       ]
     }
@@ -548,7 +573,10 @@ export default {
     }
   },
   created () {
-    const id = this.$route.params.id
+    // 克隆: /task/create?clone=<任务ID>, 载入该任务的全部配置作为新任务的初始值
+    const cloneId = this.$route.query.clone
+    const id = this.$route.params.id || cloneId
+    this.isClone = !!cloneId
 
     taskService.detail(id, (taskData, hosts) => {
       if (id && !taskData) {
@@ -569,6 +597,7 @@ export default {
       }
       this.form.dependency_task_id = taskData.dependency_task_id
       this.form.spec = taskData.spec
+      this.checkSpec()
       this.form.protocol = taskData.protocol
       if (taskData.http_method) {
         this.form.http_method = taskData.http_method
@@ -586,6 +615,9 @@ export default {
       this.form.retry_times = taskData.retry_times
       this.form.retry_interval = taskData.retry_interval
       this.form.remark = taskData.remark
+      if (this.isClone) {
+        this.applyClone(taskData)
+      }
       taskData.hosts = taskData.hosts || []
       if (this.form.protocol === 2) {
         taskData.hosts.forEach((v) => {
@@ -660,14 +692,64 @@ export default {
 
       taskService.update(this.form, () => {
         this.$router.push('/task')
+      }, (code, msg) => {
+        // 名称相关的错误(重复/过长/为空)直接标在名称输入框下面, 并滚动到可见位置
+        if (msg.includes('名称') || msg.includes('name ')) {
+          this.nameError = msg
+          this.$nextTick(() => document.querySelector('.el-form-item.is-error')?.scrollIntoView({ block: 'center' }))
+        }
       })
+    },
+    // 把载入的原任务配置整理成"新任务"的初始值
+    applyClone (src) {
+      this.cloneSource = { id: src.id, name: src.name, hadChildren: !!src.dependency_task_id }
+      this.form.id = ''
+      // 名称不能与已有任务重复, 加后缀提示用户修改(最多 64 个字符)
+      this.form.name = [...(src.name + '-副本')].slice(0, 64).join('')
+      // 一个子任务只能属于一个主任务, 所以不复制子任务依赖
+      this.form.dependency_task_id = ''
     },
     cancel () {
       this.$router.push('/task')
     },
     specSelect (spec) {
       this.form.spec = spec
+      this.checkSpec()
+    },
+    onCronUse (spec) {
+      this.form.spec = spec
+      this.checkSpec()
+    },
+    // 离开输入框时: 先清理粘贴带入的不可见字符/全角字符, 再向后端确认并显示接下来的执行时间
+    checkSpec () {
+      this.form.spec = normalizeCron(this.form.spec)
+      if (!this.form.spec) {
+        this.specHint = null
+        return
+      }
+      const spec = this.form.spec
+      httpClient.get('/task/cron/preview', { spec }, (data) => {
+        if (spec !== this.form.spec) return
+        this.specHint = data.valid
+          ? { ok: true, text: '有效 · 下次执行: ' + data.next.slice(0, 3).join('  /  ') }
+          : { ok: false, text: data.error }
+      })
     }
   }
 }
 </script>
+
+<style scoped>
+.spec-hint {
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 4px;
+  width: 100%;
+}
+.spec-hint.ok {
+  color: var(--el-color-success);
+}
+.spec-hint.bad {
+  color: var(--el-color-danger);
+}
+</style>

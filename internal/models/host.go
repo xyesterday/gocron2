@@ -1,7 +1,7 @@
 package models
 
 import (
-	"github.com/go-xorm/xorm"
+	"xorm.io/xorm"
 )
 
 // 主机
@@ -25,21 +25,21 @@ func (host *Host) Create() (insertId int16, err error) {
 }
 
 func (host *Host) UpdateBean(id int16) (int64, error) {
-	return Db.ID(id).Cols("name,alias,port,remark").Update(host)
+	return Db.ID(id).Cols("name", "alias", "port", "remark").Update(host)
 }
 
 // 更新
 func (host *Host) Update(id int, data CommonMap) (int64, error) {
-	return Db.Table(host).ID(id).Update(data)
+	return Db.Table(host).ID(id).Update(map[string]interface{}(data))
 }
 
 // 删除
 func (host *Host) Delete(id int) (int64, error) {
-	return Db.Id(id).Delete(new(Host))
+	return Db.ID(id).Delete(new(Host))
 }
 
 func (host *Host) Find(id int) error {
-	_, err := Db.Id(id).Get(host)
+	_, err := Db.ID(id).Get(host)
 
 	return err
 }
@@ -66,13 +66,14 @@ func (host *Host) List(params CommonMap) ([]Host, error) {
 
 func (host *Host) AllList() ([]Host, error) {
 	list := make([]Host, 0)
-	err := Db.Cols("name,port").Desc("id").Find(&list)
+	err := Db.Cols("name", "port").Desc("id").Find(&list)
 
 	return list, err
 }
 
 func (host *Host) Total(params CommonMap) (int64, error) {
 	session := Db.NewSession()
+	defer session.Close()
 	host.parseWhere(session, params)
 	return session.Count(host)
 }
@@ -90,4 +91,10 @@ func (host *Host) parseWhere(session *xorm.Session, params CommonMap) {
 	if ok && name.(string) != "" {
 		session.And("name = ?", name)
 	}
+}
+
+// FindByName 按主机名查找, 不存在时返回的 Id 为 0
+func (host *Host) FindByName(name string) error {
+	_, err := Db.Where("name = ?", name).Get(host)
+	return err
 }

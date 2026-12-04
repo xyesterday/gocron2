@@ -3,34 +3,26 @@
 *.a
 *.so
 
-# Folders
-_obj
-_test
-
-# Architecture specific extensions/prefixes
-*.[568vq]
-[568vq].out
-
-*.cgo1.go
-*.cgo2.c
-_cgo_defun.c
-_cgo_gotypes.go
-_cgo_export.*
-
-_testmain.go
-
+# 测试/构建产物
 *.exe
 *.test
 *.prof
+/bin
+/build
+/packages
 
-.DS_Store
-.idea
+# 运行时数据(配置、SQLite 数据库、日志)
 log
 data
 conf
 profile/*
-/bin
-/build
-/packages
+
+# 前端
+node_modules
+/web/vue/dist
+# 前端构建产物(由 go:embed 内嵌), 只保留 .gitkeep
 /web/public/*
-/internal/statik
+!/web/public/.gitkeep
+
+.DS_Store
+.idea

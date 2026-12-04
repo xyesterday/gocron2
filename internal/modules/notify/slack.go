@@ -3,8 +3,7 @@ package notify
 // 发送消息到slack
 
 import (
-	"fmt"
-	"html"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -32,36 +31,39 @@ func (slack *Slack) Send(msg Message) {
 		logger.Error("#slack#channels配置为空")
 		return
 	}
-	logger.Debugf("%+v", slackSetting)
 	channels := slack.getActiveSlackChannels(slackSetting, msg)
-	logger.Debugf("%+v", channels)
-	msg["content"] = parseNotifyTemplate(slackSetting.Template, msg)
-	msg["content"] = html.UnescapeString(msg["content"].(string))
+	// slack 要求把 & < > 转义成 HTML 实体
+	msg["content"] = parseTextTemplate(slackSetting.Template, msg, slackEscape)
 	for _, channel := range channels {
 		slack.send(msg, slackSetting.Url, channel)
 	}
 }
 
+var slackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func slackEscape(s string) string {
+	return slackEscaper.Replace(s)
+}
+
 func (slack *Slack) send(msg Message, slackUrl string, channel string) {
-	formatBody := slack.format(msg["content"].(string), channel)
-	timeout := 30
-	maxTimes := 3
-	i := 0
-	for i < maxTimes {
-		resp := httpclient.PostJson(slackUrl, formatBody, timeout)
-		if resp.StatusCode == 200 {
-			break
+	content, _ := msg["content"].(string)
+	formatBody := slack.format(content, channel)
+	var lastResp httpclient.ResponseWrapper
+	for i := 0; i < maxSendTimes; i++ {
+		lastResp = httpclient.PostJson(slackUrl, formatBody, httpTimeout)
+		if lastResp.StatusCode >= 200 && lastResp.StatusCode < 300 {
+			return
 		}
-		i += 1
-		time.Sleep(2 * time.Second)
-		if i < maxTimes {
-			logger.Errorf("slack#发送消息失败#%s#消息内容-%s", resp.Body, msg["content"])
+		logger.Errorf("slack#发送消息失败(第%d次)#%d %s#消息内容-%s", i+1, lastResp.StatusCode, lastResp.Body, content)
+		if i < maxSendTimes-1 {
+			time.Sleep(retryInterval)
 		}
 	}
 }
 
 func (slack *Slack) getActiveSlackChannels(slackSetting models.Slack, msg Message) []string {
-	taskReceiverIds := strings.Split(msg["task_receiver_id"].(string), ",")
+	receiverIds, _ := msg["task_receiver_id"].(string)
+	taskReceiverIds := strings.Split(receiverIds, ",")
 	channels := []string{}
 	for _, v := range slackSetting.Channels {
 		if utils.InStringSlice(taskReceiverIds, strconv.Itoa(v.Id)) {
@@ -72,12 +74,13 @@ func (slack *Slack) getActiveSlackChannels(slackSetting models.Slack, msg Messag
 	return channels
 }
 
-// 格式化消息内容
+// 格式化消息内容。使用 encoding/json 序列化, 不再手工拼接 JSON 字符串
 func (slack *Slack) format(content string, channel string) string {
-	content = utils.EscapeJson(content)
-	specialChars := []string{"&", "<", ">"}
-	replaceChars := []string{"&amp;", "&lt;", "&gt;"}
-	content = utils.ReplaceStrings(content, specialChars, replaceChars)
+	body, _ := json.Marshal(map[string]string{
+		"text":     content,
+		"username": "gocron2",
+		"channel":  channel,
+	})
 
-	return fmt.Sprintf(`{"text":"%s","username":"gocron2", "channel":"%s"}`, content, channel)
+	return string(body)
 }

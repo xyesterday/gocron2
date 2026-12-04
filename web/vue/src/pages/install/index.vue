@@ -16,11 +16,11 @@
           >
           </el-option>
         </el-select>
-        <el-tooltip content="使用 sqlite3 时需要在数据库名称中配置文件路径，主机名/端口/用户名/密码随意" placement="top">
+        <el-tooltip content="SQLite 单机版: 只需填写数据库文件名(相对 conf 目录, 也可写绝对路径), 无需安装数据库服务" placement="top">
           <el-icon><QuestionFilled /></el-icon>
         </el-tooltip>
       </el-form-item>
-      <el-row>
+      <el-row v-if="form.db_type !== 'sqlite3'">
         <el-col :span="12">
           <el-form-item label="主机名" prop="db_host">
             <el-input v-model="form.db_host"></el-input>
@@ -32,7 +32,7 @@
           </el-form-item>
         </el-col>
       </el-row>
-      <el-row>
+      <el-row v-if="form.db_type !== 'sqlite3'">
         <el-col :span="12">
           <el-form-item label="用户名" prop="db_username">
             <el-input v-model="form.db_username"></el-input>
@@ -46,10 +46,10 @@
       </el-row>
       <el-row>
         <el-col :span="12">
-          <el-form-item label="数据库名称" prop="db_name">
+          <el-form-item :label="form.db_type === 'sqlite3' ? '数据库文件' : '数据库名称'" prop="db_name">
             <el-input
               v-model="form.db_name"
-              placeholder="如果数据库不存在, 需提前创建"
+              :placeholder="form.db_type === 'sqlite3' ? '如 gocron2.db, 文件不存在会自动创建' : '如果数据库不存在, 需提前创建'"
             ></el-input>
           </el-form-item>
         </el-col>
@@ -59,7 +59,7 @@
           </el-form-item>
         </el-col>
       </el-row>
-      <el-row>
+      <el-row v-if="form.db_type !== 'sqlite3'">
         <el-col :span="12">
           <el-form-item label="SSL模式" prop="db_sslmode">
             <el-input
@@ -77,7 +77,7 @@
           </el-form-item>
         </el-col>
       </el-row>
-      <el-row>
+      <el-row v-if="form.db_type !== 'sqlite3'">
         <el-col :span="12">
           <el-form-item label="SSL证书" prop="db_ssl_cert_file">
             <el-input
@@ -95,7 +95,7 @@
           </el-form-item>
         </el-col>
       </el-row>
-      <el-row>
+      <el-row v-if="form.db_type !== 'sqlite3'">
         <el-col :span="12">
           <el-form-item label="SSL SN" prop="db_ssl_server_name">
             <el-input
@@ -149,12 +149,12 @@ export default {
   data () {
     return {
       form: {
-        db_type: 'mysql',
+        db_type: 'sqlite3',
         db_host: '127.0.0.1',
-        db_port: 3306,
+        db_port: 1,
         db_username: 'root',
         db_password: '',
-        db_name: 'gocron2',
+        db_name: 'gocron2.db',
         db_table_prefix: '',
         db_sslmode: '',
         db_ssl_ca_file: '',

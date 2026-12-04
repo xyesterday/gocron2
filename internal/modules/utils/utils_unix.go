@@ -1,39 +1,37 @@
 //go:build !windows
-// +build !windows
 
 package utils
 
 import (
-	"errors"
+	"os"
 	"os/exec"
+	"strings"
 	"syscall"
-
-	"golang.org/x/net/context"
 )
 
-type Result struct {
-	output string
-	err    error
+// 优先使用 bash, 精简镜像(如 alpine)中没有 bash 时退回 sh
+func shellPath() string {
+	if p, err := exec.LookPath("bash"); err == nil {
+		return p
+	}
+
+	return "/bin/sh"
 }
 
-// 执行shell命令，可设置执行超时时间
-func ExecShell(ctx context.Context, command string) (string, error) {
-	cmd := exec.Command("/bin/bash", "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-	}
-	resultChan := make(chan Result)
-	go func() {
-		output, err := cmd.CombinedOutput()
-		resultChan <- Result{string(output), err}
-	}()
-	select {
-	case <-ctx.Done():
-		if cmd.Process.Pid > 0 {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+// shellCommand 构造执行 shell 命令的 Cmd, 以及超时时杀掉整个进程树的函数
+func shellCommand(command string) (*exec.Cmd, func(*os.Process)) {
+	cmd := exec.Command(shellPath(), "-c", command)
+	// 独立进程组, 超时时可以整组杀掉(包括命令派生的子进程)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	return cmd, func(p *os.Process) {
+		if p != nil && p.Pid > 0 {
+			_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
 		}
-		return "", errors.New("timeout killed")
-	case result := <-resultChan:
-		return result.output, result.err
 	}
+}
+
+// normalizeOutput protobuf 的 string 字段要求合法 UTF-8, 二进制输出需要替换非法字节
+func normalizeOutput(s string) string {
+	return strings.ToValidUTF8(s, "�")
 }

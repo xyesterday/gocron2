@@ -37,8 +37,8 @@ export default {
     ], callback)
   },
 
-  update (data, callback) {
-    httpClient.post('/task/store', data, callback)
+  update (data, callback, onFail) {
+    httpClient.post('/task/store', data, callback, onFail)
   },
 
   remove (id, callback) {
@@ -55,6 +55,16 @@ export default {
 
   run (id, callback) {
     httpClient.get(`/task/run/${id}`, {}, callback)
+  },
+
+  // 导出任务(迁移用): ids 为空表示全部
+  exportTasks (params, callback) {
+    httpClient.get('/task/export', params, callback)
+  },
+
+  // 导入任务: dry_run=1 只预览, 不写入任何数据
+  importTasks (data, callback) {
+    httpClient.post('/task/import', data, callback)
   },
 
   tagList(callback){

@@ -28,10 +28,12 @@ func (th *TaskHost) Remove(taskId int) error {
 }
 
 func (th *TaskHost) Add(taskId int, hostIds []int) error {
-
 	err := th.Remove(taskId)
 	if err != nil {
 		return err
+	}
+	if len(hostIds) == 0 {
+		return nil // xorm 不允许插入空切片
 	}
 
 	taskHosts := make([]TaskHost, len(hostIds))
@@ -47,11 +49,10 @@ func (th *TaskHost) Add(taskId int, hostIds []int) error {
 
 func (th *TaskHost) GetHostIdsByTaskId(taskId int) ([]TaskHostDetail, error) {
 	list := make([]TaskHostDetail, 0)
-	fields := "th.id,th.host_id,h.alias,h.name,h.port"
 	err := Db.Alias("th").
-		Join("LEFT", hostTableName(), "th.host_id=h.id").
+		Join("LEFT", hostTableName(), "th.host_id = h.id").
 		Where("th.task_id = ?", taskId).
-		Cols(fields).
+		Select("th.id, th.host_id, h.alias, h.name, h.port").
 		Find(&list)
 
 	return list, err

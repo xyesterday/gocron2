@@ -2,8 +2,12 @@ syntax = "proto3";
 
 package rpc;
 
+option go_package = "github.com/up9cloud/gocron2/internal/modules/rpc/proto;rpc";
+
 service Task {
     rpc Run(TaskRequest) returns (TaskResponse) {}
+    // 流式执行: 节点边执行边把输出推送给调度器, 最后一条消息 done=true 并带上错误信息
+    rpc RunStream(TaskRequest) returns (stream TaskChunk) {}
 }
 
 message TaskRequest {
@@ -15,4 +19,10 @@ message TaskRequest {
 message TaskResponse {
     string output = 1; // 命令标准输出
     string error = 2;  // 命令错误
+}
+
+message TaskChunk {
+    string output = 1; // 本次新增的输出
+    string error = 2;  // 命令错误(只在最后一条消息中出现)
+    bool done = 3;     // 是否是最后一条消息
 }

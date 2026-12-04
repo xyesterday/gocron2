@@ -35,9 +35,9 @@ axios.interceptors.response.use(data => {
   return Promise.reject(error)
 })
 
-function handle (promise, next) {
+function handle (promise, next, onFail) {
   promise
-    .then((res) => successCallback(res, next))
+    .then((res) => successCallback(res, next, onFail))
     .catch((error) => failureCallback(error))
     // .finally(() => {
     //   count--
@@ -61,13 +61,18 @@ function checkResponseCode (code, msg) {
     case SUCCESS_CODE:
       return true
     default:
-      ElMessage({ message: msg })
+      // 业务失败用红色、可关闭、停留更久的提示(原来是 3 秒的灰色提示, 很容易没看清就消失了)
+      ElMessage({ message: msg, type: 'error', showClose: true, duration: 6000 })
       return false
   }
 }
 
-function successCallback (res, next) {
+function successCallback (res, next, onFail) {
   if (!checkResponseCode(res.data.code, res.data.message)) {
+    // 业务失败(非未登录/未安装)时通知调用方, 让页面可以把错误标在对应的输入框上
+    if (onFail && res.data.code !== AUTH_ERROR_CODE && res.data.code !== APP_NOT_INSTALL_CODE) {
+      onFail(res.data.code, res.data.message)
+    }
     return
   }
   if (!next) {
@@ -121,7 +126,7 @@ export default {
       // })
   },
 
-  post (uri, data, next) {
+  post (uri, data, next, onFail) {
     const promise = axios.post(uri, Qs.stringify(data), {
       headers: {
         post: {
@@ -129,6 +134,6 @@ export default {
         }
       }
     })
-    handle(promise, next)
+    handle(promise, next, onFail)
   }
 }

@@ -1,25 +1,21 @@
 package loginlog
 
 import (
+	"github.com/gin-gonic/gin"
+
 	"github.com/up9cloud/gocron2/internal/models"
-	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
 	"github.com/up9cloud/gocron2/internal/routers/base"
-	macaron "gopkg.in/macaron.v1"
 )
 
-func Index(ctx *macaron.Context) string {
+func Index(c *gin.Context) string {
 	loginLogModel := new(models.LoginLog)
 	params := models.CommonMap{}
-	base.ParsePageAndPageSize(ctx, params)
+	base.ParsePageAndPageSize(c, params)
 	total, err := loginLogModel.Total()
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 	loginLogs, err := loginLogModel.List(params)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 
 	jsonResp := utils.JsonResponse{}
 

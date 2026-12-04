@@ -1,20 +1,26 @@
 package models
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
-	"crypto/tls"
-	"crypto/x509"
-	"io/ioutil"
-
-	macaron "gopkg.in/macaron.v1"
-
 	"github.com/go-sql-driver/mysql"
-	"github.com/go-xorm/core"
-	"github.com/go-xorm/xorm"
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib" // 注册 "pgx" 驱动
+	_ "modernc.org/sqlite"             // 纯 Go 的 SQLite, 注册 "sqlite" 驱动, 不需要 CGO
+	"xorm.io/xorm"
+	"xorm.io/xorm/log"
+	"xorm.io/xorm/names"
+	"xorm.io/xorm/schemas"
+
 	"github.com/up9cloud/gocron2/internal/modules/app"
 	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/setting"
@@ -44,8 +50,17 @@ const (
 const DefaultTimeFormat = "2006-01-02 15:04:05"
 
 const (
-	dbPingInterval = 90 * time.Second
-	dbMaxLiftTime  = 2 * time.Hour
+	dbMaxLifeTime = 2 * time.Hour
+	dbMaxIdleTime = 5 * time.Minute
+	// SQLite 同一时刻只允许一个写入者, 连接数过多只会增加锁竞争
+	sqliteMaxOpenConns = 8
+)
+
+// 配置文件中支持的数据库类型
+const (
+	EngineMySQL    = "mysql"
+	EnginePostgres = "postgres"
+	EngineSQLite   = "sqlite3"
 )
 
 type BaseModel struct {
@@ -74,101 +89,220 @@ func (model *BaseModel) pageLimitOffset() int {
 	return (model.Page - 1) * model.PageSize
 }
 
+// NormalizeEngine 规范化配置中的数据库类型名称, 不支持时返回错误
+func NormalizeEngine(name string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "mysql", "mariadb":
+		return EngineMySQL, nil
+	case "postgres", "postgresql", "pgsql", "pg":
+		return EnginePostgres, nil
+	case "sqlite3", "sqlite":
+		return EngineSQLite, nil
+	}
+	return "", fmt.Errorf("不支持的数据库类型: %q (可选 mysql, postgres, sqlite3)", name)
+}
+
+// xorm 使用的 database/sql 驱动名
+func driverName(engine string) string {
+	switch engine {
+	case EnginePostgres:
+		return "pgx"
+	case EngineSQLite:
+		return "sqlite"
+	}
+	return "mysql"
+}
+
+// SQLiteFile 返回 SQLite 数据库文件的完整路径: 绝对路径原样使用, 相对路径放在 conf 目录下
+func SQLiteFile(database string) string {
+	if filepath.IsAbs(database) {
+		return filepath.Clean(database)
+	}
+	return filepath.Join(app.ConfDir, database)
+}
+
+// 创建xorm引擎(不修改任何全局状态)
+func newEngine(s *setting.Setting) (*xorm.Engine, string, error) {
+	engineName, err := NormalizeEngine(s.Db.Engine)
+	if err != nil {
+		return nil, "", err
+	}
+	dsn, err := getDbEngineDSN(s)
+	if err != nil {
+		return nil, "", err
+	}
+	engine, err := xorm.NewEngine(driverName(engineName), dsn)
+	if err != nil {
+		return nil, "", err
+	}
+	return engine, engineName, nil
+}
+
 // 创建Db
 func CreateDb() *xorm.Engine {
-	dsn, err := getDbEngineDSN(app.Setting)
+	engine, engineName, err := newEngine(app.Setting)
 	if err != nil {
-		logger.Fatal("创建xorm引擎失败", err)
+		logger.Fatal("创建xorm引擎失败: ", err)
 	}
-	engine, err := xorm.NewEngine(app.Setting.Db.Engine, dsn)
-	if err != nil {
-		logger.Fatal("创建xorm引擎失败", err)
+
+	maxOpen := app.Setting.Db.MaxOpenConns
+	if engineName == EngineSQLite && (maxOpen <= 0 || maxOpen > sqliteMaxOpenConns) {
+		maxOpen = sqliteMaxOpenConns
 	}
 	engine.SetMaxIdleConns(app.Setting.Db.MaxIdleConns)
-	engine.SetMaxOpenConns(app.Setting.Db.MaxOpenConns)
-	engine.SetConnMaxLifetime(dbMaxLiftTime)
+	engine.SetMaxOpenConns(maxOpen)
+	engine.SetConnMaxLifetime(dbMaxLifeTime)
+	// 空闲连接超过一定时间就回收, 避免被数据库服务端(wait_timeout)断开后拿到失效连接
+	engine.DB().SetConnMaxIdleTime(dbMaxIdleTime)
 
 	if app.Setting.Db.Prefix != "" {
 		// 设置表前缀
 		TablePrefix = app.Setting.Db.Prefix
-		mapper := core.NewPrefixMapper(core.SnakeMapper{}, app.Setting.Db.Prefix)
-		engine.SetTableMapper(mapper)
-	}
-	// 本地环境开启日志
-	if macaron.Env == macaron.DEV {
-		engine.ShowSQL(true)
-		engine.Logger().SetLevel(core.LOG_DEBUG)
+		engine.SetTableMapper(names.NewPrefixMapper(names.SnakeMapper{}, app.Setting.Db.Prefix))
+	} else {
+		TablePrefix = ""
 	}
 
-	go keepDbAlive(engine)
+	// DEBUG 模式输出 SQL
+	if logger.IsDebug() {
+		engine.ShowSQL(true)
+		engine.SetLogLevel(log.LOG_DEBUG)
+	} else {
+		engine.SetLogLevel(log.LOG_WARNING)
+	}
 
 	return engine
 }
 
-// 创建临时数据库连接
-func CreateTmpDb(setting *setting.Setting) (*xorm.Engine, error) {
-	dsn, err := getDbEngineDSN(setting)
-	if err != nil {
-		return nil, err
-	}
-	return xorm.NewEngine(setting.Db.Engine, dsn)
+// 创建临时数据库连接, 仅用于安装时测试连接
+func CreateTmpDb(s *setting.Setting) (*xorm.Engine, error) {
+	engine, _, err := newEngine(s)
+	return engine, err
+}
+
+// dbType 返回当前连接的数据库类型
+func dbType() schemas.DBType {
+	return Db.Dialect().URI().DBType
+}
+
+// quoteTable 返回带引号的表名(已包含表前缀)
+func quoteTable(name string) string {
+	return Db.Dialect().Quoter().Quote(TablePrefix + name)
 }
 
 // 获取数据库引擎DSN  mysql,sqlite,postgres
-func getDbEngineDSN(setting *setting.Setting) (string, error) {
-	engine := strings.ToLower(setting.Db.Engine)
-	dsn := ""
-	switch engine {
-	case "mysql":
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=%s&allowNativePasswords=true",
-			setting.Db.User,
-			setting.Db.Password,
-			setting.Db.Host,
-			setting.Db.Port,
-			setting.Db.Database,
-			setting.Db.Charset)
-		if setting.Db.Sslmode == "true" || setting.Db.Sslmode == "skip-verify" {
-			tlsConfig, err := getTlsConfig(setting)
-			if err != nil {
-				return dsn, err
-			}
-			mysql.RegisterTLSConfig("custom", tlsConfig)
-			dsn += "&tls=custom"
-		}
-	case "postgres":
-		dsn = fmt.Sprintf("user=%s password=%s host=%s port=%d dbname=%s sslmode=disable",
-			setting.Db.User,
-			setting.Db.Password,
-			setting.Db.Host,
-			setting.Db.Port,
-			setting.Db.Database)
-	case "sqlite3":
-		dsn = fmt.Sprintf("%s/%s", app.ConfDir, setting.Db.Database)
+func getDbEngineDSN(s *setting.Setting) (string, error) {
+	engine, err := NormalizeEngine(s.Db.Engine)
+	if err != nil {
+		return "", err
 	}
+	switch engine {
+	case EngineSQLite:
+		return sqliteDSN(s)
+	case EnginePostgres:
+		return postgresDSN(s)
+	default:
+		return mysqlDSN(s)
+	}
+}
 
-	return dsn, nil
+// SQLite: 开启 WAL + busy_timeout, 否则并发写入(调度器写日志、用户操作 UI)会出现 "database is locked"
+func sqliteDSN(s *setting.Setting) (string, error) {
+	name := strings.TrimSpace(s.Db.Database)
+	if name == "" {
+		return "", errors.New("sqlite3 需要指定数据库文件名")
+	}
+	if strings.ContainsAny(name, "?#") {
+		return "", errors.New("sqlite3 数据库文件名不能包含 ? 或 #")
+	}
+	file := SQLiteFile(name)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return "", fmt.Errorf("创建 sqlite3 数据库目录失败: %w", err)
+	}
+	// modernc.org/sqlite 支持在文件名后追加 ?_pragma=... 来设置连接参数。
+	// _txlock=immediate: 事务一开始就取得写锁, 避免读锁升级写锁时直接报 SQLITE_BUSY
+	return file + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate", nil
+}
+
+func postgresDSN(s *setting.Setting) (string, error) {
+	u := &url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(s.Db.User, s.Db.Password),
+		Host:   net.JoinHostPort(s.Db.Host, strconv.Itoa(s.Db.Port)),
+		Path:   "/" + s.Db.Database,
+	}
+	q := url.Values{}
+	switch s.Db.Sslmode {
+	case "true":
+		q.Set("sslmode", "verify-full")
+	case "skip-verify":
+		q.Set("sslmode", "require")
+	default:
+		q.Set("sslmode", "disable")
+	}
+	if q.Get("sslmode") != "disable" {
+		if s.Db.SslCaFile != "" {
+			q.Set("sslrootcert", s.Db.SslCaFile)
+		}
+		if s.Db.SslCertFile != "" {
+			q.Set("sslcert", s.Db.SslCertFile)
+		}
+		if s.Db.SslKeyFile != "" {
+			q.Set("sslkey", s.Db.SslKeyFile)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func mysqlDSN(s *setting.Setting) (string, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = s.Db.User
+	cfg.Passwd = s.Db.Password
+	cfg.Net = "tcp"
+	cfg.Addr = net.JoinHostPort(s.Db.Host, strconv.Itoa(s.Db.Port))
+	cfg.DBName = s.Db.Database
+	cfg.AllowNativePasswords = true
+	charset := s.Db.Charset
+	if charset == "" {
+		charset = "utf8mb4"
+	}
+	cfg.Params = map[string]string{"charset": charset}
+	if s.Db.Sslmode == "true" || s.Db.Sslmode == "skip-verify" {
+		tlsConfig, err := getTlsConfig(s)
+		if err != nil {
+			return "", err
+		}
+		const tlsName = "gocron2"
+		if err := mysql.RegisterTLSConfig(tlsName, tlsConfig); err != nil {
+			return "", err
+		}
+		cfg.TLSConfig = tlsName
+	}
+	return cfg.FormatDSN(), nil
 }
 
 func getTlsConfig(setting *setting.Setting) (*tls.Config, error) {
 	// https://godoc.org/github.com/go-sql-driver/mysql#RegisterTLSConfig
 	rootCertPool := x509.NewCertPool()
-	pem, err := ioutil.ReadFile(setting.Db.SslCaFile)
+	pem, err := os.ReadFile(setting.Db.SslCaFile)
 	if err != nil {
 		return nil, err
 	}
 	if ok := rootCertPool.AppendCertsFromPEM(pem); !ok {
-		return nil, fmt.Errorf("Failed to append PEM.")
+		return nil, fmt.Errorf("failed to append PEM")
 	}
-	clientCert := make([]tls.Certificate, 0, 1)
-	certs, err := tls.LoadX509KeyPair(setting.Db.SslCertFile, setting.Db.SslKeyFile)
-	if err != nil {
-		return nil, err
-	}
-	clientCert = append(clientCert, certs)
 	cfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      rootCertPool,
-		Certificates: clientCert,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    rootCertPool,
+	}
+	// 客户端证书是可选的(很多服务端只需要校验服务端证书)
+	if setting.Db.SslCertFile != "" || setting.Db.SslKeyFile != "" {
+		certs, err := tls.LoadX509KeyPair(setting.Db.SslCertFile, setting.Db.SslKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Certificates = []tls.Certificate{certs}
 	}
 	if setting.Db.Sslmode == "skip-verify" {
 		cfg.InsecureSkipVerify = true
@@ -199,17 +333,4 @@ func getTlsConfig(setting *setting.Setting) (*tls.Config, error) {
 		}
 	}
 	return cfg, nil
-}
-
-func keepDbAlive(engine *xorm.Engine) {
-	//lint:ignore SA1015 this func only used when initializing
-	t := time.Tick(dbPingInterval)
-	var err error
-	for {
-		<-t
-		err = engine.Ping()
-		if err != nil {
-			logger.Infof("database ping: %s", err)
-		}
-	}
 }

@@ -17,7 +17,7 @@ function parse(status) {
             effect: "light",
         }
         case 1: return {
-            type: 'success',
+            type: 'primary',
             text: '执行中',
             effect: 'plain',
         }

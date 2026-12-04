@@ -91,7 +91,7 @@ init() {
         VERSION=`git_latest_tag`
     fi
     GIT_COMMIT_ID=`git_latest_commit`
-    LDFLAGS="-w -X 'main.AppVersion=${VERSION}' -X 'main.BuildDate=`date '+%Y-%m-%d %H:%M:%S'`' -X 'main.GitCommit=${GIT_COMMIT_ID}'"
+    LDFLAGS="-s -w -X 'main.AppVersion=${VERSION}' -X 'main.BuildDate=`date '+%Y-%m-%d %H:%M:%S'`' -X 'main.GitCommit=${GIT_COMMIT_ID}'"
 
     mkdir -p ${BUILD_DIR}
     mkdir -p ${PACKAGE_DIR}
@@ -112,7 +112,7 @@ build() {
         fi
         for arch in "${INPUT_ARCH[@]}";do
             local build_target_dir="${binary_name}-${VERSION}-${os}-${arch}"
-            env CGO_ENABLED=0 GOOS=${os} GOARCH=${arch} go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${build_target_dir}/${output_filename} ${main_file}
+            env CGO_ENABLED=0 GOOS=${os} GOARCH=${arch} go build -trimpath -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${build_target_dir}/${output_filename} ${main_file}
         done
     done
 }

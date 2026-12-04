@@ -57,41 +57,42 @@ const (
 )
 
 // 初始化基本字段 邮件、slack等
-func (setting *Setting) InitBasicField() {
-	setting.Code = SlackCode
-	setting.Key = SlackUrlKey
-	setting.Value = ""
-	Db.Insert(setting)
-	setting.Id = 0
+func (setting *Setting) InitBasicField() error {
+	defaults := []Setting{
+		{Code: SlackCode, Key: SlackUrlKey, Value: ""},
+		{Code: SlackCode, Key: SlackTemplateKey, Value: strings.TrimSpace(slackTemplate)},
+		{Code: MailCode, Key: MailServerKey, Value: ""},
+		{Code: MailCode, Key: MailTemplateKey, Value: strings.TrimSpace(emailTemplate)},
+		{Code: WebhookCode, Key: WebhookTemplateKey, Value: strings.TrimSpace(webhookTemplate)},
+		{Code: WebhookCode, Key: WebhookUrlKey, Value: ""},
+	}
+	for i := range defaults {
+		if _, err := Db.Insert(&defaults[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	setting.Code = SlackCode
-	setting.Key = SlackTemplateKey
-	setting.Value = strings.TrimSpace(slackTemplate)
-	Db.Insert(setting)
-	setting.Id = 0
-
-	setting.Code = MailCode
-	setting.Key = MailServerKey
-	setting.Value = ""
-	Db.Insert(setting)
-	setting.Id = 0
-
-	setting.Code = MailCode
-	setting.Key = MailTemplateKey
-	setting.Value = strings.TrimSpace(emailTemplate)
-	Db.Insert(setting)
-	setting.Id = 0
-
-	setting.Code = WebhookCode
-	setting.Key = WebhookTemplateKey
-	setting.Value = strings.TrimSpace(webhookTemplate)
-	Db.Insert(setting)
-	setting.Id = 0
-
-	setting.Code = WebhookCode
-	setting.Key = WebhookUrlKey
-	setting.Value = ""
-	Db.Insert(setting)
+// upsert 更新 code+key 对应的配置值, 不存在时插入
+func upsertSetting(code, key, value string) error {
+	affected, err := Db.Cols("value").Update(&Setting{Value: value}, &Setting{Code: code, Key: key})
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+	// MySQL 在值没有变化时 affected 也可能为 0, 先确认行是否存在再决定是否插入
+	count, err := Db.Count(&Setting{Code: code, Key: key})
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	_, err = Db.Insert(&Setting{Code: code, Key: key, Value: value})
+	return err
 }
 
 // region slack配置
@@ -110,7 +111,7 @@ type Channel struct {
 func (setting *Setting) Slack() (Slack, error) {
 	list := make([]Setting, 0)
 	err := Db.Where("code = ?", SlackCode).Find(&list)
-	slack := Slack{}
+	slack := Slack{Channels: make([]Channel, 0)}
 	if err != nil {
 		return slack, err
 	}
@@ -136,41 +137,26 @@ func (setting *Setting) formatSlack(list []Setting, slack *Slack) {
 }
 
 func (setting *Setting) UpdateSlack(url, template string) error {
-	setting.Value = url
-
-	Db.Cols("value").Update(setting, Setting{Code: SlackCode, Key: SlackUrlKey})
-
-	setting.Value = template
-	Db.Cols("value").Update(setting, Setting{Code: SlackCode, Key: SlackTemplateKey})
-
-	return nil
+	if err := upsertSetting(SlackCode, SlackUrlKey, url); err != nil {
+		return err
+	}
+	return upsertSetting(SlackCode, SlackTemplateKey, template)
 }
 
 // 创建slack渠道
 func (setting *Setting) CreateChannel(channel string) (int64, error) {
-	setting.Code = SlackCode
-	setting.Key = SlackChannelKey
-	setting.Value = channel
-
-	return Db.Insert(setting)
+	return Db.Insert(&Setting{Code: SlackCode, Key: SlackChannelKey, Value: channel})
 }
 
 func (setting *Setting) IsChannelExist(channel string) bool {
-	setting.Code = SlackCode
-	setting.Key = SlackChannelKey
-	setting.Value = channel
-
-	count, _ := Db.Count(setting)
+	count, _ := Db.Count(&Setting{Code: SlackCode, Key: SlackChannelKey, Value: channel})
 
 	return count > 0
 }
 
 // 删除slack渠道
 func (setting *Setting) RemoveChannel(id int) (int64, error) {
-	setting.Code = SlackCode
-	setting.Key = SlackChannelKey
-	setting.Id = id
-	return Db.Delete(setting)
+	return Db.Delete(&Setting{Id: id, Code: SlackCode, Key: SlackChannelKey})
 }
 
 // endregion
@@ -205,50 +191,45 @@ func (setting *Setting) Mail() (Mail, error) {
 }
 
 func (setting *Setting) formatMail(list []Setting, mail *Mail) {
-	mailUser := MailUser{}
 	for _, v := range list {
 		switch v.Key {
 		case MailServerKey:
-			json.Unmarshal([]byte(v.Value), mail)
+			if v.Value != "" {
+				_ = json.Unmarshal([]byte(v.Value), mail)
+			}
 		case MailUserKey:
-			json.Unmarshal([]byte(v.Value), &mailUser)
+			// 每个用户使用独立的变量, 避免上一条记录的字段残留到下一条
+			mailUser := MailUser{}
+			if err := json.Unmarshal([]byte(v.Value), &mailUser); err != nil {
+				continue
+			}
 			mailUser.Id = v.Id
 			mail.MailUsers = append(mail.MailUsers, mailUser)
 		case MailTemplateKey:
 			mail.Template = v.Value
 		}
-
 	}
 }
 
 func (setting *Setting) UpdateMail(config, template string) error {
-	setting.Value = config
-	Db.Cols("value").Update(setting, Setting{Code: MailCode, Key: MailServerKey})
-
-	setting.Value = template
-	Db.Cols("value").Update(setting, Setting{Code: MailCode, Key: MailTemplateKey})
-
-	return nil
+	if err := upsertSetting(MailCode, MailServerKey, config); err != nil {
+		return err
+	}
+	return upsertSetting(MailCode, MailTemplateKey, template)
 }
 
 func (setting *Setting) CreateMailUser(username, email string) (int64, error) {
-	setting.Code = MailCode
-	setting.Key = MailUserKey
 	mailUser := MailUser{0, username, email}
 	jsonByte, err := json.Marshal(mailUser)
 	if err != nil {
 		return 0, err
 	}
-	setting.Value = string(jsonByte)
 
-	return Db.Insert(setting)
+	return Db.Insert(&Setting{Code: MailCode, Key: MailUserKey, Value: string(jsonByte)})
 }
 
 func (setting *Setting) RemoveMailUser(id int) (int64, error) {
-	setting.Code = MailCode
-	setting.Key = MailUserKey
-	setting.Id = id
-	return Db.Delete(setting)
+	return Db.Delete(&Setting{Id: id, Code: MailCode, Key: MailUserKey})
 }
 
 type WebHook struct {
@@ -277,19 +258,14 @@ func (setting *Setting) formatWebhook(list []Setting, webHook *WebHook) {
 		case WebhookTemplateKey:
 			webHook.Template = v.Value
 		}
-
 	}
 }
 
 func (setting *Setting) UpdateWebHook(url, template string) error {
-	setting.Value = url
-
-	Db.Cols("value").Update(setting, Setting{Code: WebhookCode, Key: WebhookUrlKey})
-
-	setting.Value = template
-	Db.Cols("value").Update(setting, Setting{Code: WebhookCode, Key: WebhookTemplateKey})
-
-	return nil
+	if err := upsertSetting(WebhookCode, WebhookUrlKey, url); err != nil {
+		return err
+	}
+	return upsertSetting(WebhookCode, WebhookTemplateKey, template)
 }
 
 // endregion

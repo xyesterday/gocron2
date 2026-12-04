@@ -2,20 +2,29 @@ package grpcpool
 
 import (
 	"context"
-	"strings"
+	"errors"
+	"fmt"
+	"net"
 	"sync"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+
 	"github.com/up9cloud/gocron2/internal/modules/app"
 	"github.com/up9cloud/gocron2/internal/modules/rpc/auth"
-	"github.com/up9cloud/gocron2/internal/modules/rpc/proto"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/keepalive"
+	rpc "github.com/up9cloud/gocron2/internal/modules/rpc/proto"
 )
 
 const (
 	backOffMaxDelay = 3 * time.Second
-	dialTimeout     = 2 * time.Second
+	// 单条消息的大小上限: 节点端输出被截断到 1MB, 这里留出足够余量
+	maxMsgSize = 8 << 20
 )
 
 var (
@@ -36,7 +45,7 @@ type Client struct {
 }
 
 type GRPCPool struct {
-	// map key格式 ip:port
+	// map key格式 host:port
 	conns map[string]*Client
 	mu    sync.RWMutex
 }
@@ -66,7 +75,7 @@ func (p *GRPCPool) Release(addr string) {
 		return
 	}
 	delete(p.conns, addr)
-	client.conn.Close()
+	_ = client.conn.Close()
 }
 
 // 创建连接
@@ -80,18 +89,26 @@ func (p *GRPCPool) factory(addr string) (*Client, error) {
 	}
 	opts := []grpc.DialOption{
 		grpc.WithKeepaliveParams(keepAliveParams),
-		grpc.WithBackoffMaxDelay(backOffMaxDelay),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: backOffMaxDelay},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgSize)),
 	}
 
 	if !app.Setting.EnableTLS {
-		opts = append(opts, grpc.WithInsecure())
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {
-		server := strings.Split(addr, ":")
+		// 用 SplitHostPort 取主机部分, 同时支持 IPv6 的 [::1]:5921 写法
+		serverName, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			serverName = addr
+		}
 		certificate := auth.Certificate{
 			CAFile:     app.Setting.CAFile,
 			CertFile:   app.Setting.CertFile,
 			KeyFile:    app.Setting.KeyFile,
-			ServerName: server[0],
+			ServerName: serverName,
 		}
 
 		transportCreds, err := certificate.GetTransportCredsForClient()
@@ -101,10 +118,8 @@ func (p *GRPCPool) factory(addr string) (*Client, error) {
 		opts = append(opts, grpc.WithTransportCredentials(transportCreds))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	defer cancel()
-
-	conn, err := grpc.DialContext(ctx, addr, opts...)
+	// NewClient 不会立即建立连接(首次调用时才连接), 主机暂时不可用也不会阻塞调度器
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -117,4 +132,37 @@ func (p *GRPCPool) factory(addr string) (*Client, error) {
 	p.conns[addr] = client
 
 	return client, nil
+}
+
+// Probe 检查节点是否在线: 对节点发一个 gRPC 标准健康检查请求, 不会在节点上执行任何命令。
+//
+// 判断规则: 健康检查调用成功即在线; 连接失败、握手失败(如 TLS 证书不匹配)、超时都算离线。
+func (p *GRPCPool) Probe(addr string, timeout time.Duration) error {
+	client, err := p.clientFor(addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err = healthpb.NewHealthClient(client.conn).Check(ctx, &healthpb.HealthCheckRequest{})
+	if err == nil {
+		return nil
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded:
+		return fmt.Errorf("连接超时(%s)", timeout)
+	case codes.Unavailable:
+		return errors.New("无法连接")
+	}
+	return err
+}
+
+func (p *GRPCPool) clientFor(addr string) (*Client, error) {
+	p.mu.RLock()
+	client, ok := p.conns[addr]
+	p.mu.RUnlock()
+	if ok {
+		return client, nil
+	}
+	return p.factory(addr)
 }

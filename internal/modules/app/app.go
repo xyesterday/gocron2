@@ -1,83 +1,92 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
-
-	"fmt"
-	"io/ioutil"
 	"strconv"
 	"strings"
 
-	"github.com/ouqiang/goutil"
 	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/setting"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
 )
 
+// HomeEnv 通过该环境变量可以指定应用根目录(conf/、log/ 所在目录)
+const HomeEnv = "GOCRON2_HOME"
+
 var (
 	// AppDir 应用根目录
-	AppDir string // 应用根目录
+	AppDir string
 	// ConfDir 配置文件目录
-	ConfDir string // 配置目录
+	ConfDir string
 	// LogDir 日志目录
-	LogDir string // 日志目录
+	LogDir string
 	// AppConfig 配置文件
-	AppConfig string // 应用配置文件
+	AppConfig string
 	// Installed 应用是否已安装
-	Installed bool // 应用是否安装过
+	Installed bool
 	// Setting 应用配置
-	Setting *setting.Setting // 应用配置
+	Setting *setting.Setting
 	// VersionId 版本号
-	VersionId int // 版本号
-	// VersionFile 版本文件
-	VersionFile string // 版本号文件
+	VersionId int
+	// VersionFile 版本号文件
+	VersionFile string
 )
 
-// InitEnv 初始化
-func InitEnv(versionString string) {
-	logger.InitLogger()
+// WorkDir 获取应用根目录: 优先使用环境变量 GOCRON2_HOME, 否则是可执行文件所在目录(如果在 bin 目录下则取其上级目录)
+func WorkDir() (string, error) {
+	if home := strings.TrimSpace(os.Getenv(HomeEnv)); home != "" {
+		return filepath.Abs(home)
+	}
+	execPath, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	wd := filepath.Dir(execPath)
+	if filepath.Base(wd) == "bin" {
+		wd = filepath.Dir(wd)
+	}
+
+	return wd, nil
+}
+
+// InitEnv 初始化。debug 为 true 时输出 DEBUG 日志
+func InitEnv(versionString string, debug bool) {
 	var err error
-	AppDir, err = goutil.WorkDir()
+	AppDir, err = WorkDir()
 	if err != nil {
 		logger.Fatal(err)
 	}
-	ConfDir = filepath.Join(AppDir, "/conf")
-	LogDir = filepath.Join(AppDir, "/log")
-	AppConfig = filepath.Join(ConfDir, "/app.ini")
-	VersionFile = filepath.Join(ConfDir, "/.version")
+	ConfDir = filepath.Join(AppDir, "conf")
+	LogDir = filepath.Join(AppDir, "log")
+	AppConfig = filepath.Join(ConfDir, "app.ini")
+	VersionFile = filepath.Join(ConfDir, ".version")
 	createDirIfNotExists(ConfDir, LogDir)
+	logger.Init(LogDir, debug)
 	Installed = IsInstalled()
 	VersionId = ToNumberVersion(versionString)
 }
 
 // IsInstalled 判断应用是否已安装
 func IsInstalled() bool {
-	_, err := os.Stat(filepath.Join(ConfDir, "/install.lock"))
-	if os.IsNotExist(err) {
-		return false
-	}
-
-	return true
+	return utils.FileExist(filepath.Join(ConfDir, "install.lock"))
 }
 
 // CreateInstallLock 创建安装锁文件
 func CreateInstallLock() error {
-	_, err := os.Create(filepath.Join(ConfDir, "/install.lock"))
+	f, err := os.Create(filepath.Join(ConfDir, "install.lock"))
 	if err != nil {
 		logger.Error("创建安装锁文件conf/install.lock失败")
+		return err
 	}
 
-	return err
+	return f.Close()
 }
 
 // UpdateVersionFile 更新应用版本号文件
 func UpdateVersionFile() {
-	err := ioutil.WriteFile(VersionFile,
-		[]byte(strconv.Itoa(VersionId)),
-		0644,
-	)
-
+	err := os.WriteFile(VersionFile, []byte(strconv.Itoa(VersionId)), 0644)
 	if err != nil {
 		logger.Fatal(err)
 	}
@@ -89,7 +98,7 @@ func GetCurrentVersionId() int {
 		return 0
 	}
 
-	bytes, err := ioutil.ReadFile(VersionFile)
+	bytes, err := os.ReadFile(VersionFile)
 	if err != nil {
 		logger.Fatal(err)
 	}
@@ -103,9 +112,11 @@ func GetCurrentVersionId() int {
 }
 
 // ToNumberVersion 把字符串版本号a.b.c转换为整数版本号abc
+//
+// 注意: 这是历史格式(1.6.6 => 166), 迁移脚本依赖它, 不要改动。
 func ToNumberVersion(versionString string) int {
 	versionString = strings.TrimPrefix(versionString, "v")
-	v := strings.Replace(versionString, ".", "", -1)
+	v := strings.ReplaceAll(versionString, ".", "")
 	if len(v) < 3 {
 		v += "0"
 	}
@@ -118,14 +129,10 @@ func ToNumberVersion(versionString string) int {
 	return versionId
 }
 
-// 检测目录是否存在
+// 创建不存在的目录
 func createDirIfNotExists(path ...string) {
 	for _, value := range path {
-		if utils.FileExist(value) {
-			continue
-		}
-		err := os.Mkdir(value, 0755)
-		if err != nil {
+		if err := os.MkdirAll(value, 0755); err != nil {
 			logger.Fatal(fmt.Sprintf("创建目录失败:%s", err.Error()))
 		}
 	}

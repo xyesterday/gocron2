@@ -5,33 +5,29 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-macaron/binding"
+	"github.com/gin-gonic/gin"
+
 	"github.com/up9cloud/gocron2/internal/models"
 	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/rpc/client"
 	"github.com/up9cloud/gocron2/internal/modules/rpc/grpcpool"
-	"github.com/up9cloud/gocron2/internal/modules/rpc/proto"
+	rpc "github.com/up9cloud/gocron2/internal/modules/rpc/proto"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
 	"github.com/up9cloud/gocron2/internal/routers/base"
 	"github.com/up9cloud/gocron2/internal/service"
-	macaron "gopkg.in/macaron.v1"
 )
 
 const testConnectionCommand = "echo hello"
 const testConnectionTimeout = 5
 
 // Index 主机列表
-func Index(ctx *macaron.Context) string {
+func Index(c *gin.Context) string {
 	hostModel := new(models.Host)
-	queryParams := parseQueryParams(ctx)
+	queryParams := parseQueryParams(c)
 	total, err := hostModel.Total(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 	hosts, err := hostModel.List(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 
 	jsonResp := utils.JsonResponse{}
 
@@ -42,13 +38,11 @@ func Index(ctx *macaron.Context) string {
 }
 
 // All 获取所有主机
-func All(ctx *macaron.Context) string {
+func All(c *gin.Context) string {
 	hostModel := new(models.Host)
 	hostModel.PageSize = -1
 	hosts, err := hostModel.List(models.CommonMap{})
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 
 	jsonResp := utils.JsonResponse{}
 
@@ -56,9 +50,9 @@ func All(ctx *macaron.Context) string {
 }
 
 // Detail 主机详情
-func Detail(ctx *macaron.Context) string {
+func Detail(c *gin.Context) string {
 	hostModel := new(models.Host)
-	id := ctx.ParamsInt(":id")
+	id := base.ParamInt(c, "id")
 	err := hostModel.Find(id)
 	jsonResp := utils.JsonResponse{}
 	if err != nil || hostModel.Id == 0 {
@@ -70,28 +64,22 @@ func Detail(ctx *macaron.Context) string {
 }
 
 type HostForm struct {
-	Id     int16
-	Name   string `binding:"Required;MaxSize(64)"`
-	Alias  string `binding:"Required;MaxSize(32)"`
-	Port   int    `binding:"Required;Range(1-65535)"`
-	Remark string
-}
-
-// Error 表单验证错误处理
-func (f HostForm) Error(ctx *macaron.Context, errs binding.Errors) {
-	if len(errs) == 0 {
-		return
-	}
-	json := utils.JsonResponse{}
-	content := json.CommonFailure("表单验证失败, 请检测输入")
-	ctx.Write([]byte(content))
+	Id     int16  `form:"id"`
+	Name   string `form:"name" binding:"required,max=64"`
+	Alias  string `form:"alias" binding:"required,max=32"`
+	Port   int    `form:"port" binding:"required,min=1,max=65535"` // 旧版写成 Range(1-65535), 语法无效, 端口实际没有被校验
+	Remark string `form:"remark"`
 }
 
 // Store 保存、修改主机信息
-func Store(ctx *macaron.Context, form HostForm) string {
+func Store(c *gin.Context, form HostForm) string {
 	json := utils.JsonResponse{}
 	hostModel := new(models.Host)
 	id := form.Id
+	form.Name = strings.TrimSpace(form.Name)
+	if form.Name == "" {
+		return json.CommonFailure("主机名不能为空")
+	}
 	nameExist, err := hostModel.NameExists(form.Name, form.Id)
 	if err != nil {
 		return json.CommonFailure("操作失败", err)
@@ -100,18 +88,20 @@ func Store(ctx *macaron.Context, form HostForm) string {
 		return json.CommonFailure("主机名已存在")
 	}
 
-	hostModel.Name = strings.TrimSpace(form.Name)
+	hostModel.Name = form.Name
 	hostModel.Alias = strings.TrimSpace(form.Alias)
 	hostModel.Port = form.Port
 	hostModel.Remark = strings.TrimSpace(form.Remark)
 	isCreate := false
 	oldHostModel := new(models.Host)
-	err = oldHostModel.Find(int(id))
-	if err != nil {
-		return json.CommonFailure("主机不存在")
-	}
-
 	if id > 0 {
+		err = oldHostModel.Find(int(id))
+		if err != nil {
+			return json.CommonFailure("查询主机失败", err)
+		}
+		if oldHostModel.Id == 0 {
+			return json.CommonFailure("主机不存在")
+		}
 		_, err = hostModel.UpdateBean(id)
 	} else {
 		isCreate = true
@@ -122,8 +112,8 @@ func Store(ctx *macaron.Context, form HostForm) string {
 	}
 
 	if !isCreate {
-		oldAddr := fmt.Sprintf("%s:%d", oldHostModel.Name, oldHostModel.Port)
-		newAddr := fmt.Sprintf("%s:%d", hostModel.Name, hostModel.Port)
+		oldAddr := client.Addr(oldHostModel.Name, oldHostModel.Port)
+		newAddr := client.Addr(hostModel.Name, hostModel.Port)
 		if oldAddr != newAddr {
 			grpcpool.Pool.Release(oldAddr)
 		}
@@ -136,12 +126,13 @@ func Store(ctx *macaron.Context, form HostForm) string {
 		service.ServiceTask.BatchAdd(tasks)
 	}
 
+	service.InvalidateHostStatus()
 	return json.Success("保存成功", nil)
 }
 
 // Remove 删除主机
-func Remove(ctx *macaron.Context) string {
-	id, err := strconv.Atoi(ctx.Params(":id"))
+func Remove(c *gin.Context) string {
+	id, err := strconv.Atoi(c.Param("id"))
 	json := utils.JsonResponse{}
 	if err != nil {
 		return json.CommonFailure("参数错误", err)
@@ -156,9 +147,9 @@ func Remove(ctx *macaron.Context) string {
 	}
 
 	hostModel := new(models.Host)
-	err = hostModel.Find(int(id))
-	if err != nil {
-		return json.CommonFailure("主机不存在")
+	err = hostModel.Find(id)
+	if err != nil || hostModel.Id == 0 {
+		return json.CommonFailure("主机不存在", err)
 	}
 
 	_, err = hostModel.Delete(id)
@@ -166,15 +157,15 @@ func Remove(ctx *macaron.Context) string {
 		return json.CommonFailure("操作失败", err)
 	}
 
-	addr := fmt.Sprintf("%s:%d", hostModel.Name, hostModel.Port)
-	grpcpool.Pool.Release(addr)
+	grpcpool.Pool.Release(client.Addr(hostModel.Name, hostModel.Port))
 
+	service.InvalidateHostStatus()
 	return json.Success("操作成功", nil)
 }
 
 // Ping 测试主机是否可连接
-func Ping(ctx *macaron.Context) string {
-	id := ctx.ParamsInt(":id")
+func Ping(c *gin.Context) string {
+	id := base.ParamInt(c, "id")
 	hostModel := new(models.Host)
 	err := hostModel.Find(id)
 	json := utils.JsonResponse{}
@@ -187,18 +178,29 @@ func Ping(ctx *macaron.Context) string {
 	taskReq.Timeout = testConnectionTimeout
 	output, err := client.Exec(hostModel.Name, hostModel.Port, taskReq)
 	if err != nil {
-		return json.CommonFailure("连接失败-"+err.Error()+" "+output, err)
+		return json.CommonFailure(fmt.Sprintf("连接失败-%s %s", err, output), err)
 	}
 
 	return json.Success("连接成功", nil)
 }
 
 // 解析查询参数
-func parseQueryParams(ctx *macaron.Context) models.CommonMap {
+func parseQueryParams(c *gin.Context) models.CommonMap {
 	var params = models.CommonMap{}
-	params["Id"] = ctx.QueryInt("id")
-	params["Name"] = ctx.QueryTrim("name")
-	base.ParsePageAndPageSize(ctx, params)
+	params["Id"] = base.QueryInt(c, "id")
+	params["Name"] = base.QueryTrim(c, "name")
+	base.ParsePageAndPageSize(c, params)
 
 	return params
+}
+
+// Status 所有节点的在线状态(轻量的 gRPC 健康检查, 不会在节点上执行命令)。页面顶部的节点指示灯定时调用它。
+func Status(c *gin.Context) string {
+	jsonResp := utils.JsonResponse{}
+	list, err := service.CheckHosts(base.QueryInt(c, "force") == 1)
+	if err != nil {
+		return jsonResp.CommonFailure(utils.FailureContent, err)
+	}
+
+	return jsonResp.Success("", list)
 }

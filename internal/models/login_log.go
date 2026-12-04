@@ -9,7 +9,7 @@ import (
 type LoginLog struct {
 	Id        int       `json:"id" xorm:"pk autoincr notnull "`
 	Username  string    `json:"username" xorm:"varchar(32) notnull"`
-	Ip        string    `json:"ip" xorm:"varchar(15) not null"`
+	Ip        string    `json:"ip" xorm:"varchar(45) notnull"` // 45 可容纳完整的 IPv6 文本地址
 	Created   time.Time `json:"created" xorm:"datetime notnull created"`
 	BaseModel `json:"-" xorm:"-"`
 }

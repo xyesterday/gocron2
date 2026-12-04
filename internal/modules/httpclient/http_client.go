@@ -5,9 +5,12 @@ package httpclient
 import (
 	"bytes"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/up9cloud/gocron2/internal/modules/utils"
 )
 
 type ResponseWrapper struct {
@@ -17,7 +20,7 @@ type ResponseWrapper struct {
 }
 
 func Get(url string, timeout int) ResponseWrapper {
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return createRequestError(err)
 	}
@@ -26,23 +29,21 @@ func Get(url string, timeout int) ResponseWrapper {
 }
 
 func PostParams(url string, params string, timeout int) ResponseWrapper {
-	buf := bytes.NewBufferString(params)
-	req, err := http.NewRequest("POST", url, buf)
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(params))
 	if err != nil {
 		return createRequestError(err)
 	}
-	req.Header.Set("Content-type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	return request(req, timeout)
 }
 
 func PostJson(url string, body string, timeout int) ResponseWrapper {
-	buf := bytes.NewBufferString(body)
-	req, err := http.NewRequest("POST", url, buf)
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBufferString(body))
 	if err != nil {
 		return createRequestError(err)
 	}
-	req.Header.Set("Content-type", "application/json")
+	req.Header.Set("Content-Type", "application/json")
 
 	return request(req, timeout)
 }
@@ -60,13 +61,14 @@ func request(req *http.Request, timeout int) ResponseWrapper {
 		return wrapper
 	}
 	defer resp.Body.Close()
-	body, err := ioutil.ReadAll(resp.Body)
+	// 限制读取的响应体大小, 避免被恶意/异常的大响应撑爆内存
+	body, err := io.ReadAll(io.LimitReader(resp.Body, utils.MaxOutputBytes+1))
 	if err != nil {
 		wrapper.Body = fmt.Sprintf("读取HTTP请求返回值失败-%s", err.Error())
 		return wrapper
 	}
 	wrapper.StatusCode = resp.StatusCode
-	wrapper.Body = string(body)
+	wrapper.Body = utils.TruncateOutput(strings.ToValidUTF8(string(body), "�"))
 	wrapper.Header = resp.Header
 
 	return wrapper

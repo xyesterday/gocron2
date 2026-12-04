@@ -1,52 +1,33 @@
 //go:build windows
-// +build windows
 
 package utils
 
 import (
-	"errors"
+	"os"
 	"os/exec"
 	"strconv"
 	"syscall"
-
-	"golang.org/x/net/context"
 )
 
-type Result struct {
-	output string
-	err    error
-}
-
-// 执行shell命令，可设置执行超时时间
-func ExecShell(ctx context.Context, command string) (string, error) {
-	cmd := exec.Command("cmd", "/C", command)
-	// 隐藏cmd窗口
+// shellCommand 构造执行 shell 命令的 Cmd, 以及超时时杀掉整个进程树的函数
+func shellCommand(command string) (*exec.Cmd, func(*os.Process)) {
+	cmd := exec.Command("cmd.exe")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
+		HideWindow: true, // 隐藏cmd窗口
+		// 直接指定命令行, 避免 Go 对参数中的引号做转义导致带引号的命令失效
+		CmdLine: `cmd.exe /S /C "` + command + `"`,
 	}
-	var resultChan chan Result = make(chan Result)
-	go func() {
-		output, err := cmd.CombinedOutput()
-		resultChan <- Result{string(output), err}
-	}()
-	select {
-	case <-ctx.Done():
-		if cmd.Process.Pid > 0 {
-			exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
-			cmd.Process.Kill()
+
+	return cmd, func(p *os.Process) {
+		if p == nil {
+			return
 		}
-		return "", errors.New("timeout killed")
-	case result := <-resultChan:
-		return ConvertEncoding(result.output), result.err
+		_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(p.Pid)).Run()
+		_ = p.Kill()
 	}
 }
 
-func ConvertEncoding(outputGBK string) string {
-	// windows平台编码为gbk，需转换为utf8才能入库
-	outputUTF8, ok := GBK2UTF8(outputGBK)
-	if ok {
-		return outputUTF8
-	}
-
-	return outputGBK
+// normalizeOutput windows 控制台输出通常是 GBK, 需转换为 UTF-8 才能入库/传输
+func normalizeOutput(s string) string {
+	return ToUTF8(s)
 }

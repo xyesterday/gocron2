@@ -5,15 +5,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
-	_ "github.com/mattn/go-sqlite3"
-	macaron "gopkg.in/macaron.v1"
-
-	"github.com/go-macaron/binding"
+	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/up9cloud/gocron2/internal/models"
 	"github.com/up9cloud/gocron2/internal/modules/app"
+	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/setting"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
 	"github.com/up9cloud/gocron2/internal/service"
@@ -21,46 +21,58 @@ import (
 
 // 系统安装
 
+// InstallForm 安装表单。使用 SQLite 时不需要主机/端口/用户名, 只需要 db_name(数据库文件)。
 type InstallForm struct {
-	DbType               string `binding:"In(mysql,postgres,sqlite3)"`
-	DbHost               string `binding:"Required;MaxSize(50)"`
-	DbPort               int    `binding:"Required;Range(1,65535)"`
-	DbUsername           string `binding:"Required;MaxSize(50)"`
-	DbPassword           string `binding:"exists;MaxSize(30)"`
-	DbName               string `binding:"Required;MaxSize(50)"`
-	DbTablePrefix        string `binding:"MaxSize(20)"`
-	DbSslmode            string `binding:"In(,false,true,skip-verify)"`
-	DbSslCaFile          string `binding:"MaxSize(255)"`
-	DbSslCertFile        string `binding:"MaxSize(255)"`
-	DbSslKeyFile         string `binding:"MaxSize(255)"`
-	DbSslServerName      string `binding:"MaxSize(255)"`
-	AdminUsername        string `binding:"Required;MinSize(3)"`
-	AdminPassword        string `binding:"Required;MinSize(6)"`
-	ConfirmAdminPassword string `binding:"Required;MinSize(6)"`
-	AdminEmail           string `binding:"Required;Email;MaxSize(50)"`
+	DbType               string `form:"db_type" binding:"required,oneof=mysql postgres sqlite3"`
+	DbHost               string `form:"db_host" binding:"required_unless=DbType sqlite3,max=50"`
+	DbPort               int    `form:"db_port" binding:"required_unless=DbType sqlite3,omitempty,min=1,max=65535"`
+	DbUsername           string `form:"db_username" binding:"required_unless=DbType sqlite3,max=50"`
+	DbPassword           string `form:"db_password" binding:"max=64"`
+	DbName               string `form:"db_name" binding:"required,max=200"`
+	DbTablePrefix        string `form:"db_table_prefix" binding:"max=20"`
+	DbSslmode            string `form:"db_sslmode" binding:"omitempty,oneof=false true skip-verify"`
+	DbSslCaFile          string `form:"db_ssl_ca_file" binding:"max=255"`
+	DbSslCertFile        string `form:"db_ssl_cert_file" binding:"max=255"`
+	DbSslKeyFile         string `form:"db_ssl_key_file" binding:"max=255"`
+	DbSslServerName      string `form:"db_ssl_server_name" binding:"max=255"`
+	AdminUsername        string `form:"admin_username" binding:"required,min=3"`
+	AdminPassword        string `form:"admin_password" binding:"required,min=6,max=72"`
+	ConfirmAdminPassword string `form:"confirm_admin_password" binding:"required,min=6,max=72"`
+	AdminEmail           string `form:"admin_email" binding:"required,email,max=50"`
 }
 
-func (f InstallForm) Error(ctx *macaron.Context, errs binding.Errors) {
-	if len(errs) == 0 {
-		return
+// 同一时刻只允许一个安装请求, 避免并发安装互相踩踏
+var installMu sync.Mutex
+
+// 表前缀只允许字母数字下划线, 因为它会被拼进原生 SQL 与索引名
+func validPrefix(p string) bool {
+	for _, r := range p {
+		if !(r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
 	}
-	json := utils.JsonResponse{}
-	newErrs := make([]error, len(errs))
-	for i, e := range errs {
-		newErrs[i] = fmt.Errorf("表单验证失败, 请检测输入: {Fields: %s; Kind: %s; Error: %s}", strings.Join(e.Fields(), ", "), e.Kind(), e.Error())
-	}
-	content := json.CommonFailure("表单验证失败, 请检测输入", newErrs...)
-	ctx.Write([]byte(content))
+	return true
 }
 
 // 安装
-func Store(ctx *macaron.Context, form InstallForm) string {
+func Store(c *gin.Context, form InstallForm) string {
 	json := utils.JsonResponse{}
+	installMu.Lock()
+	defer installMu.Unlock()
 	if app.Installed {
 		return json.CommonFailure("系统已安装!")
 	}
 	if form.AdminPassword != form.ConfirmAdminPassword {
 		return json.CommonFailure("两次输入密码不匹配")
+	}
+	if !validPrefix(form.DbTablePrefix) {
+		return json.CommonFailure("表前缀只能包含字母、数字和下划线")
+	}
+	if form.DbType == models.EngineSQLite {
+		// 路径穿越/特殊字符在 models.sqliteDSN 中校验; 这里只做友好提示
+		if strings.ContainsAny(form.DbName, "?#") {
+			return json.CommonFailure("sqlite3 数据库文件名不能包含 ? 或 #")
+		}
 	}
 	err := testDbConnection(form)
 	if err != nil {
@@ -83,6 +95,7 @@ func Store(ctx *macaron.Context, form InstallForm) string {
 	migration := new(models.Migration)
 	err = migration.Install(form.DbName)
 	if err != nil {
+		_ = models.Db.Close()
 		return json.CommonFailure(fmt.Sprintf("创建数据库表失败-%s", err.Error()), err)
 	}
 
@@ -104,6 +117,7 @@ func Store(ctx *macaron.Context, form InstallForm) string {
 	app.Installed = true
 	// 初始化定时任务
 	service.ServiceTask.Initialize()
+	logger.Infof("安装完成, 数据库类型: %s", form.DbType)
 
 	return json.Success("安装成功", nil)
 }
@@ -118,6 +132,7 @@ func writeConfig(form InstallForm) error {
 		"db.password", form.DbPassword,
 		"db.database", form.DbName,
 		"db.prefix", form.DbTablePrefix,
+		"db.charset", "utf8mb4",
 		"db.sslmode", form.DbSslmode,
 		"db.ssl_ca_file", form.DbSslCaFile,
 		"db.ssl_cert_file", form.DbSslCertFile,
@@ -154,29 +169,25 @@ func testDbConnection(form InstallForm) error {
 	s.Db.SslCertFile = form.DbSslCertFile
 	s.Db.SslKeyFile = form.DbSslKeyFile
 	s.Db.SslServerName = form.DbSslServerName
-	s.Db.Charset = "utf8"
+	s.Db.Charset = "utf8mb4"
 	db, err := models.CreateTmpDb(&s)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	err = db.Ping()
-	if s.Db.Engine == "postgres" && err != nil {
-		pgError, ok := err.(*pq.Error)
-		if ok && pgError.Code == "3D000" {
-			err = errors.New("数据库不存在")
-		}
-		return err
+	if err == nil {
+		return nil
 	}
 
-	if s.Db.Engine == "mysql" && err != nil {
-		mysqlError, ok := err.(*mysql.MySQLError)
-		if ok && mysqlError.Number == 1049 {
-			err = errors.New("数据库不存在")
-		}
-		return err
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "3D000" {
+		return errors.New("数据库不存在")
+	}
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) && myErr.Number == 1049 {
+		return errors.New("数据库不存在")
 	}
 
 	return err
-
 }

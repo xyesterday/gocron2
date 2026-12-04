@@ -3,7 +3,8 @@ package models
 import (
 	"time"
 
-	"github.com/go-xorm/xorm"
+	"xorm.io/xorm"
+	"xorm.io/xorm/schemas"
 )
 
 type TaskType int8
@@ -12,7 +13,7 @@ type TaskType int8
 type TaskLog struct {
 	Id         int64        `json:"id" xorm:"bigint pk autoincr"`
 	TaskId     int          `json:"task_id" xorm:"int notnull index default 0"`       // 任务id
-	Name       string       `json:"name" xorm:"varchar(32) notnull"`                  // 任务名称
+	Name       string       `json:"name" xorm:"varchar(64) notnull"`                  // 任务名称
 	Spec       string       `json:"spec" xorm:"varchar(64) notnull"`                  // crontab
 	Protocol   TaskProtocol `json:"protocol" xorm:"tinyint notnull index"`            // 协议 1:http 2:RPC
 	Command    string       `json:"command" xorm:"varchar(256) notnull"`              // URL地址或shell命令
@@ -27,10 +28,6 @@ type TaskLog struct {
 	BaseModel  `json:"-" xorm:"-"`
 }
 
-func taskLogTableName() []string {
-	return []string{TablePrefix + "task_log", "th"}
-}
-
 func (taskLog *TaskLog) Create() (insertId int64, err error) {
 	_, err = Db.Insert(taskLog)
 	if err == nil {
@@ -42,24 +39,20 @@ func (taskLog *TaskLog) Create() (insertId int64, err error) {
 
 // 更新
 func (taskLog *TaskLog) Update(id int64, data CommonMap) (int64, error) {
-	return Db.Table(taskLog).ID(id).Update(data)
+	return Db.Table(taskLog).ID(id).Update(map[string]interface{}(data))
 }
 
 func (taskLog *TaskLog) List(params CommonMap) ([]TaskLog, error) {
 	taskLog.parsePageAndPageSize(params)
 	list := make([]TaskLog, 0)
-	session := Db.Desc("id")
+	session := Db.NewSession()
+	defer session.Close()
+	// 列表不返回 result: 它可能很大(最多 1MB), 而日志页面在"执行中"时会定时刷新列表; 需要结果时用 Detail 单独获取
+	session.Desc("id").Omit("result")
 	taskLog.parseWhere(session, params)
 	err := session.Limit(taskLog.PageSize, taskLog.pageLimitOffset()).Find(&list)
-	if len(list) > 0 {
-		for i, item := range list {
-			endTime := item.EndTime
-			if item.Status == Running {
-				endTime = time.Now()
-			}
-			execSeconds := endTime.Sub(item.StartTime).Seconds()
-			list[i].TotalTime = int(execSeconds)
-		}
+	for i := range list {
+		list[i].fillTotalTime()
 	}
 
 	return list, err
@@ -67,27 +60,37 @@ func (taskLog *TaskLog) List(params CommonMap) ([]TaskLog, error) {
 
 // 清空表
 func (taskLog *TaskLog) Clear() (int64, error) {
-	_, err := Db.Exec("TRUNCATE TABLE " + taskLogTableName()[0])
+	table := quoteTable("task_log")
+	var err error
+	switch dbType() {
+	case schemas.SQLITE:
+		// SQLite 不支持 TRUNCATE
+		_, err = Db.Exec("DELETE FROM " + table)
+	case schemas.POSTGRES:
+		_, err = Db.Exec("TRUNCATE TABLE " + table + " RESTART IDENTITY")
+	default:
+		_, err = Db.Exec("TRUNCATE TABLE " + table)
+	}
 	return 1, err
 }
 
 // 删除N个月前的日志
 func (taskLog *TaskLog) Remove(id int) (int64, error) {
 	t := time.Now().AddDate(0, -id, 0)
-	return Db.Where("start_time <= ?", t.Format(DefaultTimeFormat)).Delete(taskLog)
+	return Db.Where("start_time <= ?", t.Format(DefaultTimeFormat)).Delete(new(TaskLog))
 }
 
 // 删除N天前的日志
 func (taskLog *TaskLog) RemoveDay(id int) (int64, error) {
 	t := time.Now().AddDate(0, 0, -id)
-	return Db.Where("start_time <= ?", t.Format(DefaultTimeFormat)).Delete(taskLog)
+	return Db.Where("start_time <= ?", t.Format(DefaultTimeFormat)).Delete(new(TaskLog))
 }
 
 func (taskLog *TaskLog) Total(params CommonMap) (int64, error) {
 	session := Db.NewSession()
 	defer session.Close()
 	taskLog.parseWhere(session, params)
-	return session.Count(taskLog)
+	return session.Count(new(TaskLog))
 }
 
 // 解析where
@@ -107,4 +110,25 @@ func (taskLog *TaskLog) parseWhere(session *xorm.Session, params CommonMap) {
 	if ok && status.(int) > -1 {
 		session.And("status = ?", status)
 	}
+}
+
+// Detail 获取单条日志(包含完整的 result)。日志不存在时返回的 Id 为 0。
+func (taskLog *TaskLog) Detail(id int64) (TaskLog, error) {
+	t := TaskLog{}
+	if _, err := Db.ID(id).Get(&t); err != nil {
+		return t, err
+	}
+	if t.Id != 0 {
+		t.fillTotalTime()
+	}
+	return t, nil
+}
+
+// fillTotalTime 计算执行总时长(秒): 执行中的任务计算到现在
+func (taskLog *TaskLog) fillTotalTime() {
+	endTime := taskLog.EndTime
+	if taskLog.Status == Running {
+		endTime = time.Now()
+	}
+	taskLog.TotalTime = int(endTime.Sub(taskLog.StartTime).Seconds())
 }

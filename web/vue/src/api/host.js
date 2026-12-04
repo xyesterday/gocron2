@@ -22,6 +22,11 @@ export default {
     httpClient.post(`/host/remove/${id}`, {}, callback)
   },
 
+  // 所有节点的在线状态(轻量检测, 不会在节点上执行命令)
+  status (callback) {
+    httpClient.get('/host/status', {}, callback)
+  },
+
   ping (id, callback) {
     httpClient.get(`/host/ping/${id}`, {}, callback)
   }

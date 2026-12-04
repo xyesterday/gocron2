@@ -24,7 +24,11 @@
       <span>系统管理</span>
     </el-menu-item>
 
-    <el-menu-item @click="clickLogo" style='margin-left: auto;'>
+    <!-- 节点在线状态: 点击跳转到任务节点页面 -->
+    <el-menu-item index="/host" style="margin-left: auto;" v-if="$store.getters.user.token">
+      <nodeStatus />
+    </el-menu-item>
+    <el-menu-item @click="clickLogo" :style="$store.getters.user.token ? '' : 'margin-left: auto;'">
       <el-icon v-if="!isDark"><Sunny /></el-icon>
       <el-icon v-if="isDark"><Moon /></el-icon>
     </el-menu-item>
@@ -44,9 +48,11 @@
 
 <script>
 import { useDark, useToggle } from '@vueuse/core'
+import nodeStatus from './nodeStatus.vue'
 const isDark = useDark()
 const toggleDark = useToggle(isDark)
 export default {
+  components: { nodeStatus },
   data () {
     return {
       logo: '🅖⚆🅒🅡🅞🅝②',

@@ -3,12 +3,13 @@ package main
 
 import (
 	"flag"
+	"fmt"
+	"log/slog"
 	"os"
 	"runtime"
 	"strings"
 
-	"github.com/ouqiang/goutil"
-	log "github.com/sirupsen/logrus"
+	"github.com/up9cloud/gocron2/internal/modules/app"
 	"github.com/up9cloud/gocron2/internal/modules/rpc/auth"
 	"github.com/up9cloud/gocron2/internal/modules/rpc/server"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
@@ -17,6 +18,11 @@ import (
 var (
 	AppVersion, BuildDate, GitCommit string
 )
+
+func fatal(format string, args ...any) {
+	slog.Error(fmt.Sprintf(format, args...))
+	os.Exit(1)
+}
 
 func main() {
 	var serverAddr string
@@ -34,30 +40,29 @@ func main() {
 	flag.StringVar(&CAFile, "ca-file", "", "./gocron2-node -ca-file path")
 	flag.StringVar(&certFile, "cert-file", "", "./gocron2-node -cert-file path")
 	flag.StringVar(&keyFile, "key-file", "", "./gocron2-node -key-file path")
-	flag.StringVar(&logLevel, "log-level", "info", "-log-level error")
+	flag.StringVar(&logLevel, "log-level", "info", "-log-level debug|info|warn|error")
 	flag.Parse()
-	level, err := log.ParseLevel(logLevel)
-	if err != nil {
-		log.Fatal(err)
+
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
+		fatal("invalid -log-level %q: %v", logLevel, err)
 	}
-	log.SetLevel(level)
+	slog.SetLogLoggerLevel(level)
 
 	if version {
-		goutil.PrintAppVersion(AppVersion, GitCommit, BuildDate)
+		fmt.Print(app.FormatVersion(AppVersion, GitCommit, BuildDate))
 		return
 	}
 
 	if enableTLS {
 		if !utils.FileExist(CAFile) {
-			log.Fatalf("failed to read ca cert file: %s", CAFile)
+			fatal("failed to read ca cert file: %s", CAFile)
 		}
 		if !utils.FileExist(certFile) {
-			log.Fatalf("failed to read server cert file: %s", certFile)
-			return
+			fatal("failed to read server cert file: %s", certFile)
 		}
 		if !utils.FileExist(keyFile) {
-			log.Fatalf("failed to read server key file: %s", keyFile)
-			return
+			fatal("failed to read server key file: %s", keyFile)
 		}
 	}
 
@@ -68,8 +73,7 @@ func main() {
 	}
 
 	if runtime.GOOS != "windows" && os.Getuid() == 0 && !allowRoot {
-		log.Fatal("Do not run gocron2-node as root user")
-		return
+		fatal("Do not run gocron2-node as root user")
 	}
 
 	server.Start(serverAddr, enableTLS, certificate)

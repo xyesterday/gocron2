@@ -1,68 +1,53 @@
 package task
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
-	"github.com/ouqiang/goutil"
+	"github.com/gin-gonic/gin"
 
-	"github.com/go-macaron/binding"
-	"github.com/jakecoffman/cron"
 	"github.com/up9cloud/gocron2/internal/models"
 	"github.com/up9cloud/gocron2/internal/modules/logger"
 	"github.com/up9cloud/gocron2/internal/modules/utils"
 	"github.com/up9cloud/gocron2/internal/routers/base"
 	"github.com/up9cloud/gocron2/internal/routers/user"
 	"github.com/up9cloud/gocron2/internal/service"
-	"gopkg.in/macaron.v1"
 )
 
 type TaskForm struct {
-	Id               int
-	Level            models.TaskLevel `binding:"Required;In(1,2)"`
-	DependencyStatus models.TaskDependencyStatus
-	DependencyTaskId string
-	Name             string `binding:"Required;MaxSize(32)"`
-	Spec             string
-	Protocol         models.TaskProtocol   `binding:"In(1,2)"`
-	Command          string                `binding:"Required;MaxSize(256)"`
-	HttpMethod       models.TaskHTTPMethod `binding:"In(1,2)"`
-	Timeout          int                   `binding:"Range(0,86400)"`
-	Multi            int8                  `binding:"In(1,2)"`
-	RetryTimes       int8
-	RetryInterval    int16
-	HostId           string
-	Tag              string
-	Remark           string
-	NotifyStatus     int8 `binding:"In(1,2,3,4)"`
-	NotifyType       int8 `binding:"In(1,2,3,4)"`
-	NotifyReceiverId string
-	NotifyKeyword    string
-	Status           models.Status `binding:"In(0,1)"`
-}
-
-func (f TaskForm) Error(ctx *macaron.Context, errs binding.Errors) {
-	if len(errs) == 0 {
-		return
-	}
-	json := utils.JsonResponse{}
-	content := json.CommonFailure("表单验证失败, 请检测输入")
-
-	ctx.Resp.Write([]byte(content))
+	Id               int                         `form:"id"`
+	Level            models.TaskLevel            `form:"level" binding:"required,oneof=1 2"`
+	DependencyStatus models.TaskDependencyStatus `form:"dependency_status"`
+	DependencyTaskId string                      `form:"dependency_task_id"`
+	Name             string                      `form:"name" binding:"required,max=64"`
+	Spec             string                      `form:"spec"`
+	Protocol         models.TaskProtocol         `form:"protocol" binding:"oneof=1 2"`
+	Command          string                      `form:"command" binding:"required,max=256"`
+	HttpMethod       models.TaskHTTPMethod       `form:"http_method" binding:"oneof=1 2"`
+	Timeout          int                         `form:"timeout" binding:"min=0,max=86400"`
+	Multi            int8                        `form:"multi" binding:"oneof=1 2"`
+	RetryTimes       int8                        `form:"retry_times"`
+	RetryInterval    int16                       `form:"retry_interval"`
+	HostId           string                      `form:"host_id"`
+	Tag              string                      `form:"tag"`
+	Remark           string                      `form:"remark"`
+	NotifyStatus     int8                        `form:"notify_status" binding:"oneof=1 2 3 4"`
+	NotifyType       int8                        `form:"notify_type" binding:"oneof=1 2 3 4"`
+	NotifyReceiverId string                      `form:"notify_receiver_id"`
+	NotifyKeyword    string                      `form:"notify_keyword"`
+	Status           models.Status               `form:"status" binding:"oneof=0 1"`
 }
 
 // 首页
-func Index(ctx *macaron.Context) string {
+func Index(c *gin.Context) string {
 	taskModel := new(models.Task)
-	queryParams := parseQueryParams(ctx)
+	queryParams := parseQueryParams(c)
 	total, err := taskModel.Total(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 	tasks, err := taskModel.List(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 	for i, item := range tasks {
 		tasks[i].NextRunTime = service.ServiceTask.NextRunTime(item)
 	}
@@ -74,17 +59,14 @@ func Index(ctx *macaron.Context) string {
 	})
 }
 
-func Dependency(ctx *macaron.Context) string {
+func Dependency(c *gin.Context) string {
 	taskModel := new(models.Task)
-	queryParams := parseQueryParams(ctx)
-	total, err := taskModel.Total(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	queryParams := parseQueryParams(c)
+	// 过滤条件必须与 DependencyList 一致, 否则分页总数与列表对不上
+	total, err := taskModel.DependencyTotal(queryParams)
+	base.LogErr(err)
 	tasks, err := taskModel.DependencyList(queryParams)
-	if err != nil {
-		logger.Error(err)
-	}
+	base.LogErr(err)
 	for i, item := range tasks {
 		tasks[i].NextRunTime = service.ServiceTask.NextRunTime(item)
 	}
@@ -97,8 +79,8 @@ func Dependency(ctx *macaron.Context) string {
 }
 
 // Detail 任务详情
-func Detail(ctx *macaron.Context) string {
-	id := ctx.ParamsInt(":id")
+func Detail(c *gin.Context) string {
+	id := base.ParamInt(c, "id")
 	taskModel := new(models.Task)
 	task, err := taskModel.Detail(id)
 	jsonResp := utils.JsonResponse{}
@@ -111,42 +93,75 @@ func Detail(ctx *macaron.Context) string {
 }
 
 // 标签列表
-func Tags(ctx *macaron.Context) string {
+func Tags(c *gin.Context) string {
 	taskModel := new(models.Task)
 	tagsList, err := taskModel.TagsList()
 	jsonResp := utils.JsonResponse{}
 	if err != nil {
-		logger.Errorf("编辑任务#获取任务Tags列表出错")
+		logger.Errorf("编辑任务#获取任务Tags列表出错: %s", err)
 		return jsonResp.Success(utils.SuccessContent, nil)
 	}
 	return jsonResp.Success(utils.SuccessContent, tagsList)
 }
 
-// 保存任务  todo 拆分为多个方法
-func Store(ctx *macaron.Context, form TaskForm) string {
+// 解析逗号分隔的整数 ID 列表, 遇到非法值返回 false
+func parseIDList(s string) ([]int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, true
+	}
+	parts := strings.Split(s, ",")
+	ids := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || n <= 0 {
+			return nil, false
+		}
+		ids = append(ids, n)
+	}
+	return ids, true
+}
+
+// 保存任务
+func Store(c *gin.Context, form TaskForm) string {
 	json := utils.JsonResponse{}
 	taskModel := models.Task{}
 	var id = form.Id
-	nameExists, err := taskModel.NameExist(form.Name, form.Id)
+	if !utf8.ValidString(form.Command) || !utf8.ValidString(form.Name) || !utf8.ValidString(form.Remark) || !utf8.ValidString(form.Tag) {
+		return json.CommonFailure("任务内容包含非法的 UTF-8 字符, 请检查编码")
+	}
+	form.Name = strings.TrimSpace(form.Name)
+	owner, err := taskModel.NameOwner(form.Name, form.Id)
 	if err != nil {
 		return json.CommonFailure(utils.FailureContent, err)
 	}
-	if nameExists {
-		return json.CommonFailure("任务名称已存在")
+	if owner.Id != 0 {
+		return json.CommonFailure(fmt.Sprintf("任务名称重复: 「%s」已被任务 ID %d 使用(启用中), 请换一个名称", form.Name, owner.Id))
 	}
 
-	if form.DependencyTaskId != "" {
-		childrenIds := strings.Split(form.DependencyTaskId, ",")
-		for _, childrenId := range childrenIds {
-			intChildrenId, _ := strconv.Atoi(childrenId)
-			childrenUsed := taskModel.ChildrenExist(id, intChildrenId)
-			if childrenUsed {
-				return json.CommonFailure("子任务不能被重复使用")
-			}
+	childrenIds, ok := parseIDList(form.DependencyTaskId)
+	if !ok {
+		return json.CommonFailure("子任务ID格式错误")
+	}
+	for _, childrenId := range childrenIds {
+		// 之前 id==0(新建任务)时这个检查恒为"已被使用", 导致新建任务时无法选择子任务
+		childrenUsed, err := taskModel.ChildrenExist(id, childrenId)
+		if err != nil {
+			return json.CommonFailure(utils.FailureContent, err)
+		}
+		if childrenUsed {
+			return json.CommonFailure("子任务不能被重复使用")
+		}
+		if id > 0 && childrenId == id {
+			return json.CommonFailure("不允许设置当前任务为子任务")
 		}
 	}
 
-	if form.Protocol == models.TaskRPC && form.HostId == "" {
+	hostIds, ok := parseIDList(form.HostId)
+	if !ok {
+		return json.CommonFailure("主机ID格式错误")
+	}
+	if form.Protocol == models.TaskRPC && len(hostIds) == 0 {
 		return json.CommonFailure("请选择主机名")
 	}
 
@@ -157,7 +172,7 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 			return json.CommonFailure("获取任务详情失败", errMsg)
 		}
 
-		if !validateWriteAuth(ctx, task.Creator) {
+		if !validateWriteAuth(c, task.Creator) {
 			return json.CommonFailure("该任务无权限操作")
 		}
 	}
@@ -178,7 +193,7 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 	taskModel.NotifyType = form.NotifyType - 1
 	taskModel.NotifyReceiverId = form.NotifyReceiverId
 	taskModel.NotifyKeyword = form.NotifyKeyword
-	taskModel.Spec = form.Spec
+	taskModel.Spec = service.NormalizeSpec(form.Spec) // 去掉粘贴带入的不可见字符/全角字符, 保存规范化后的表达式
 	taskModel.Level = form.Level
 	taskModel.Status = form.Status
 	taskModel.DependencyStatus = form.DependencyStatus
@@ -211,28 +226,17 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 	}
 
 	if taskModel.Level == models.TaskLevelParent {
-		err = goutil.PanicToError(func() {
-			cron.Parse(form.Spec)
-		})
-		if err != nil {
-			return json.CommonFailure("crontab表达式解析失败", err)
+		if err = service.ValidateNewSpec(taskModel.Spec); err != nil {
+			return json.CommonFailure("crontab表达式解析失败: "+err.Error(), err)
 		}
 	} else {
-		//taskModel.DependencyTaskId = ""
 		taskModel.Spec = ""
 	}
 
-	if id > 0 && taskModel.DependencyTaskId != "" {
-		dependencyTaskIds := strings.Split(taskModel.DependencyTaskId, ",")
-		if utils.InStringSlice(dependencyTaskIds, strconv.Itoa(id)) {
-			return json.CommonFailure("不允许设置当前任务为子任务")
-		}
-	}
-
-	taskModel.Updater = user.Uid(ctx)
+	taskModel.Updater = user.Uid(c)
 
 	if id == 0 {
-		taskModel.Creator = user.Uid(ctx)
+		taskModel.Creator = user.Uid(c)
 		id, err = taskModel.Create()
 	} else {
 		_, err = taskModel.UpdateBean(id)
@@ -244,21 +248,16 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 
 	taskHostModel := new(models.TaskHost)
 	if form.Protocol == models.TaskRPC {
-		hostIdStrList := strings.Split(form.HostId, ",")
-		hostIds := make([]int, len(hostIdStrList))
-		for i, hostIdStr := range hostIdStrList {
-			hostIds[i], _ = strconv.Atoi(hostIdStr)
+		if err := taskHostModel.Add(id, hostIds); err != nil {
+			return json.CommonFailure("保存任务主机失败", err)
 		}
-		taskHostModel.Add(id, hostIds)
 	} else {
-		taskHostModel.Remove(id)
+		base.LogErr(taskHostModel.Remove(id))
 	}
 
 	status, _ := taskModel.GetStatus(id)
-	if status == models.Enabled {
-		if taskModel.Level == models.TaskLevelParent {
-			addTaskToTimer(id)
-		}
+	if status == models.Enabled && taskModel.Level == models.TaskLevelParent {
+		addTaskToTimer(id)
 	} else {
 		service.ServiceTask.Remove(id)
 	}
@@ -267,8 +266,8 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 }
 
 // 删除任务
-func Remove(ctx *macaron.Context) string {
-	id := ctx.ParamsInt(":id")
+func Remove(c *gin.Context) string {
+	id := base.ParamInt(c, "id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
 
@@ -277,7 +276,7 @@ func Remove(ctx *macaron.Context) string {
 		return json.CommonFailure("获取任务详情失败", errMsg)
 	}
 
-	if !validateWriteAuth(ctx, task.Creator) {
+	if !validateWriteAuth(c, task.Creator) {
 		return json.CommonFailure("该任务无权限操作")
 	}
 
@@ -287,7 +286,7 @@ func Remove(ctx *macaron.Context) string {
 	}
 
 	taskHostModel := new(models.TaskHost)
-	taskHostModel.Remove(id)
+	base.LogErr(taskHostModel.Remove(id))
 
 	service.ServiceTask.Remove(id)
 
@@ -295,18 +294,18 @@ func Remove(ctx *macaron.Context) string {
 }
 
 // 激活任务
-func Enable(ctx *macaron.Context) string {
-	return changeStatus(ctx, models.Enabled)
+func Enable(c *gin.Context) string {
+	return changeStatus(c, models.Enabled)
 }
 
 // 暂停任务
-func Disable(ctx *macaron.Context) string {
-	return changeStatus(ctx, models.Disabled)
+func Disable(c *gin.Context) string {
+	return changeStatus(c, models.Disabled)
 }
 
 // 手动运行任务
-func Run(ctx *macaron.Context) string {
-	id := ctx.ParamsInt(":id")
+func Run(c *gin.Context) string {
+	id := base.ParamInt(c, "id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
 	task, err := taskModel.Detail(id)
@@ -314,19 +313,21 @@ func Run(ctx *macaron.Context) string {
 		return json.CommonFailure("获取任务详情失败", err)
 	}
 
-	if !validateWriteAuth(ctx, task.Creator) {
-		return json.CommonFailure("该任务无权限操作", err)
+	if !validateWriteAuth(c, task.Creator) {
+		return json.CommonFailure("该任务无权限操作")
 	}
 
 	task.Spec = "手动运行"
-	service.ServiceTask.Run(task)
+	if err := service.ServiceTask.Run(task); err != nil {
+		return json.CommonFailure("运行失败: "+err.Error(), err)
+	}
 
 	return json.Success("任务已开始运行, 请到任务日志中查看结果", nil)
 }
 
 // 改变任务状态
-func changeStatus(ctx *macaron.Context, status models.Status) string {
-	id := ctx.ParamsInt(":id")
+func changeStatus(c *gin.Context, status models.Status) string {
+	id := base.ParamInt(c, "id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
 
@@ -335,7 +336,7 @@ func changeStatus(ctx *macaron.Context, status models.Status) string {
 		return json.CommonFailure("获取任务详情失败", errMsg)
 	}
 
-	if !validateWriteAuth(ctx, task.Creator) {
+	if !validateWriteAuth(c, task.Creator) {
 		return json.CommonFailure("该任务无权限操作")
 	}
 
@@ -363,24 +364,28 @@ func addTaskToTimer(id int) {
 		logger.Error(err)
 		return
 	}
+	// 子任务只能由父任务触发, 不加入调度器
+	if task.Level != models.TaskLevelParent {
+		return
+	}
 
 	service.ServiceTask.RemoveAndAdd(task)
 }
 
 // 检查任务是否有写权限
-func validateWriteAuth(ctx *macaron.Context, uid int) bool {
+func validateWriteAuth(c *gin.Context, uid int) bool {
 	// 兼容历史
 	if uid == 0 {
 		return true
 	}
 
 	// 超级管理员
-	if user.IsSuperAdmin(ctx) {
+	if user.IsSuperAdmin(c) {
 		return true
 	}
 
 	// 管理员用户自己的任务
-	if uid == user.Uid(ctx) && user.IsAdmin(ctx) {
+	if uid == user.Uid(c) && user.IsAdmin(c) {
 		return true
 	}
 
@@ -388,20 +393,78 @@ func validateWriteAuth(ctx *macaron.Context, uid int) bool {
 }
 
 // 解析查询参数
-func parseQueryParams(ctx *macaron.Context) models.CommonMap {
+func parseQueryParams(c *gin.Context) models.CommonMap {
 	var params models.CommonMap = models.CommonMap{}
-	params["Id"] = ctx.QueryInt("id")
-	params["HostId"] = ctx.QueryInt("host_id")
-	params["Name"] = ctx.QueryTrim("name")
-	params["Protocol"] = ctx.QueryInt("protocol")
-	params["Tag"] = ctx.QueryTrim("tag")
-	params["Command"] = ctx.QueryTrim("command")
-	status := ctx.QueryInt("status")
+	params["Id"] = base.QueryInt(c, "id")
+	params["HostId"] = base.QueryInt(c, "host_id")
+	params["Name"] = base.QueryTrim(c, "name")
+	params["Protocol"] = base.QueryInt(c, "protocol")
+	params["Tag"] = base.QueryTrim(c, "tag")
+	params["Command"] = base.QueryTrim(c, "command")
+	status := base.QueryInt(c, "status")
 	if status >= 0 {
 		status -= 1
 	}
 	params["Status"] = status
-	base.ParsePageAndPageSize(ctx, params)
+	base.ParsePageAndPageSize(c, params)
 
 	return params
+}
+
+// CronPreview 供前端 Cron 助手使用: 校验表达式, 返回规范化结果、各段含义和接下来的执行时间
+func CronPreview(c *gin.Context) string {
+	jsonResp := utils.JsonResponse{}
+	spec := c.Request.FormValue("spec")
+	if len(spec) > 200 {
+		return jsonResp.CommonFailure("表达式过长")
+	}
+	return jsonResp.Success("", service.PreviewSpec(spec, 5))
+}
+
+// Export 导出任务(用于迁移): ids 为空表示导出全部。返回标准 JSON 响应, data 即导出文件的内容。
+func Export(c *gin.Context) string {
+	jsonResp := utils.JsonResponse{}
+	opts := service.ExportOptions{
+		Notifications: base.QueryInt(c, "notifications") == 1,
+		// SMTP 密码属于敏感信息, 只有超级管理员才能导出
+		IncludePassword: base.QueryInt(c, "smtp_password") == 1 && user.IsSuperAdmin(c),
+	}
+	for _, p := range strings.Split(base.QueryTrim(c, "ids"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n > 0 {
+			opts.TaskIds = append(opts.TaskIds, n)
+		}
+	}
+	doc, err := service.ExportTasks(opts)
+	if err != nil {
+		return jsonResp.CommonFailure("导出失败", err)
+	}
+	logger.Infof("导出任务: 用户 %s, 任务 %d 个, 含通知设置=%v, 含 SMTP 密码=%v", user.Username(c), len(doc.Tasks), opts.Notifications, opts.IncludePassword)
+
+	return jsonResp.Success(utils.SuccessContent, doc)
+}
+
+// Import 导入任务。dry_run=1 时只检查并返回预览报告, 不写入任何数据。
+func Import(c *gin.Context) string {
+	jsonResp := utils.JsonResponse{}
+	doc, err := service.ParseExport(c.Request.FormValue("data"))
+	if err != nil {
+		return jsonResp.CommonFailure(err.Error())
+	}
+	opts := service.ImportOptions{
+		DryRun:              base.QueryInt(c, "dry_run") == 1,
+		OnConflict:          base.QueryTrim(c, "on_conflict"),
+		DisableAll:          base.QueryInt(c, "disable_all") == 1,
+		ImportNotifications: base.QueryInt(c, "notifications") == 1,
+		UserId:              user.Uid(c),
+		IsSuperAdmin:        user.IsSuperAdmin(c),
+	}
+	rep, err := service.ImportTasks(doc, opts)
+	if err != nil {
+		return jsonResp.CommonFailure("导入失败: "+err.Error(), err)
+	}
+	if !opts.DryRun {
+		logger.Infof("导入任务: 用户 %s, 创建 %d, 跳过 %d, 失败 %d", user.Username(c), rep.TasksCreate, rep.TasksSkip, rep.TasksError)
+	}
+
+	return jsonResp.Success(utils.SuccessContent, rep)
 }

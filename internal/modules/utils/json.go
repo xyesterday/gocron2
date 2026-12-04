@@ -46,7 +46,9 @@ func (j *JsonResponse) Failure(code int, message string) string {
 
 func (j *JsonResponse) CommonFailure(message string, errs ...error) string {
 	for _, e := range errs {
-		logger.Warn(e)
+		if e != nil {
+			logger.Warn(e)
+		}
 	}
 	return j.Failure(ResponseFailure, message)
 }
@@ -61,6 +63,8 @@ func (j *JsonResponse) response(code int, message string, data interface{}) stri
 	result, err := json.Marshal(resp)
 	if err != nil {
 		logger.Error(err)
+		// 序列化失败时仍返回合法 JSON, 避免前端解析异常
+		return `{"code":500,"message":"服务器内部错误","data":null}`
 	}
 
 	return string(result)
